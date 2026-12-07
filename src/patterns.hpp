@@ -125,11 +125,6 @@ namespace Patterns
 		extern Pattern_t BBuildAndAsyncSendFrame;
 	}
 
-	namespace CJobMgr
-	{
-		extern Pattern_t BRouteMsgToJob;
-	}
-
 	namespace CDepotDownloadMgr
 	{
 		extern Pattern_t BYldRequestDepotManifest;

@@ -74,7 +74,6 @@ bool inChild(Scenario scenario)
 void pointRequiredHooksAt(lm_address_t target, lm_address_t stride = 0)
 {
 	for (Pattern_t* pattern : {&Patterns::CWebSocketConnection::BBuildAndAsyncSendFrame,
-	                           &Patterns::CJobMgr::BRouteMsgToJob,
 	                           &Patterns::CDepotDownloadMgr::BYldRequestDepotManifest,
 	                           &Patterns::CUser::CheckAppOwnership,
 	                           &Patterns::CUser::GetSubscribedApps,

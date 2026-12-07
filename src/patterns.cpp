@@ -691,10 +691,9 @@ bool Patterns::init()
 	// metadata.  A catalog whose required flags or symbols disagree with this
 	// registry is rejected in full.
 
-	// Locators without an x86-64 signature yet: their features stay off.
+	// Optional locators: their features degrade cleanly if absent.
 	CPackageInfoCache::LoadPackage.optional = true;
 	CUtlMemory::Grow.optional = true;
-	CJobMgr::BRouteMsgToJob.optional = true;
 	CDepotDownloadMgr::BYldRequestDepotManifest.optional = true;
 	CUser::MarkLicenseAsChanged.optional = true;
 	CUser::ProcessPendingLicenseUpdates.optional = true;
@@ -1149,19 +1148,6 @@ namespace Patterns
 			"45 31 F6 83 7F",
 			SigFollowMode::PrologueUpwards,
 			std::vector<int16_t> { 0x55, 0x41, 0x56, 0x41, 0x57, 0x41 }
-		};
-	}
-
-	namespace CJobMgr
-	{
-		// Not ported: on i386 this only fed GetManifestRequestCode answers to
-		// the donor, which the x86-64 build reads in the CM receive hook
-		// (ManifestCode::recvServiceMethodResponse) instead.
-		Pattern_t BRouteMsgToJob
-		{
-			"CJobMgr::BRouteMsgToJob",
-			"",
-			SigFollowMode::None
 		};
 	}
 

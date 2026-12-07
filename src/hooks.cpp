@@ -1395,7 +1395,6 @@ namespace Hooks
 	static bool configStoreHookReady = false;
 	static bool friendGameHookReady = false;
 	static bool traceIpcHookReady = false;
-	static bool routeMsgHookReady = false;
 	static bool manifestRequestHookReady = false;
 
 	DetourHook<TraceIPC_t> TraceIPC;
@@ -1404,7 +1403,6 @@ namespace Hooks
 	DetourHook<CCMInterface_RecvPkt_t> CCMInterface_RecvPkt;
 
 	DetourHook<CWebSocketConnection_BBuildAndAsyncSendFrame_t> CWebSocketConnection_BBuildAndAsyncSendFrame;
-	DetourHook<CJobMgr_BRouteMsgToJob_t> CJobMgr_BRouteMsgToJob;
 	DetourHook<CDepotDownloadMgr_BYldRequestDepotManifest_t> CDepotDownloadMgr_BYldRequestDepotManifest;
 
 	DetourHook<CSteamMatchmakingServers_GetServerDetails_t> CSteamMatchmakingServers_GetServerDetails;
@@ -1567,12 +1565,8 @@ bool Hooks::setup()
 		&& CSteamEngine_ProcessIPCFrame.setup(Patterns::CSteamEngine::ProcessIPCFrame, &hkSteamEngine_ProcessIPCFrame)
 		&& CSteamEngine_SetAppIdForCurrentPipe.setup(Patterns::CSteamEngine::SetAppIdForCurrentPipe, &hkSteamEngine_SetAppIdForCurrentPipe);
 
-	// Only the manifest request-code fallback rides these two detours, and
-	// each works alone: BYldRequestDepotManifest waits for a staged blob before
-	// Steam's own request, BRouteMsgToJob feeds GetManifestRequestCode answers
-	// to the donor (x86-64 reads those in the CM receive hook instead).
-	routeMsgHookReady =
-		CJobMgr_BRouteMsgToJob.setup(Patterns::CJobMgr::BRouteMsgToJob, &ManifestCode::hkBRouteMsgToJob);
+	// Only the manifest request-code fallback rides this detour:
+	// BYldRequestDepotManifest waits for a staged blob before Steam's own request.
 	manifestRequestHookReady =
 		CDepotDownloadMgr_BYldRequestDepotManifest.setup(Patterns::CDepotDownloadMgr::BYldRequestDepotManifest, &ManifestCode::hkCDepotDownloadMgr_BYldRequestDepotManifest);
 	if (!manifestRequestHookReady)
@@ -1734,8 +1728,6 @@ bool Hooks::place()
 		TraceIPC.place();
 	bool required = CCMInterface_RecvPkt.place();
 
-	if (routeMsgHookReady)
-		CJobMgr_BRouteMsgToJob.place();
 	if (manifestRequestHookReady)
 		CDepotDownloadMgr_BYldRequestDepotManifest.place();
 	required &= CSteamEngine_ProcessIPCFrame.place();
@@ -1818,7 +1810,6 @@ void Hooks::remove()
 	CCMInterface_RecvPkt.remove();
 
 	CWebSocketConnection_BBuildAndAsyncSendFrame.remove();
-	CJobMgr_BRouteMsgToJob.remove();
 	CDepotDownloadMgr_BYldRequestDepotManifest.remove();
 	CSteamEngine_ProcessIPCFrame.remove();
 	CSteamEngine_SetAppIdForCurrentPipe.remove();

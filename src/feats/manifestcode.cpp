@@ -345,9 +345,8 @@ bool resolveDonorResponse(uint64_t job, const CMsgProtoBufHeader& header,
 
 } // namespace
 
-// The i386 build read these answers in CJobMgr::BRouteMsgToJob, which has no
-// x86-64 locator. The CM receive hook sees the same packet before Steam routes
-// it to the job, and only reads it here.
+// The CM receive hook sees each ServiceMethodResponse packet before Steam
+// routes it to its job, and reads GetManifestRequestCode answers here.
 bool recvServiceMethodResponse(CNetPacket* pkt)
 {
 	if (!pkt || !pkt->isValid()) return false;
@@ -625,100 +624,6 @@ bool hkBBuildAndAsyncSendFrame(void* pConnection,
 	    pConnection, eOpCode, sendData, sendSize);
 	if (packet.body()) packet.free();
 	return success;
-}
-
-// Our side of BRouteMsgToJob: hand a GetManifestRequestCode answer to the
-// donor. Steam routes the message afterwards in every case.
-static void observeRoutedMessage(void* pMsg, void* pJob)
-{
-	// Reject not just null but any implausible pointer before dereferencing.
-	// A Steam client ABI change can shift the message/job structs these offsets
-	// walk, so a chained read (e.g. pInner = peek32(pMsg,0xc)) can yield a
-	// 0xFFFFFFFF sentinel instead of a real inner pointer; dereferencing it
-	// segfaults the whole client on the job-routing path.  Treat an
-	// implausible pointer as "no data" so this hook falls through to the
-	// original routing unchanged.
-	auto plausible = [](const void* p) -> bool {
-		const auto a = reinterpret_cast<uintptr_t>(p);
-		return a >= 0x10000u && a < 0xFFFFF000u;
-	};
-	auto peek32 = [&](const void* p, int off) -> uint32_t {
-		if (!plausible(p)) return 0;
-		return *reinterpret_cast<const uint32_t*>(
-		    static_cast<const uint8_t*>(p) + off);
-	};
-	auto peek64 = [&](const void* p, int off) -> uint64_t {
-		if (!plausible(p)) return 0;
-		return *reinterpret_cast<const uint64_t*>(
-		    static_cast<const uint8_t*>(p) + off);
-	};
-
-	const uint32_t eMsg = peek32(pJob, 0x10);
-	if (eMsg != k_EMsgServiceMethodResponse)
-	{
-		return;
-	}
-
-	auto* pInner = reinterpret_cast<uint8_t*>(peek32(pMsg, 0xc));
-	auto* pBuf   = reinterpret_cast<uint8_t*>(peek32(pInner, 0x4));
-	const uint32_t cbBuf = peek32(pInner, 0x8);
-	const uint64_t jobIdTarget = peek64(pJob, 0x8);
-
-	// pBuf is a value read out of the (client-owned) inner struct, then used as
-	// a MsgHdr*.  On an ABI-shifted client that inner read yields a 0xFFFFFFFF
-	// sentinel, which is non-null but derefs into unmapped memory (MsgHdr access
-	// below segfaults the client).  Require a plausible pointer and a sane
-	// buffer length so this whole interception falls through to the original
-	// routing on a layout this code does not recognize, instead of crashing.
-	if (!plausible(pBuf) || cbBuf < sizeof(MsgHdr) + 1 || cbBuf > (64u * 1024 * 1024))
-	{
-		return;
-	}
-
-	const auto* hdrPtr = reinterpret_cast<const MsgHdr*>(pBuf);
-	const uint32_t cbProtoHdr = hdrPtr->headerLength;
-	// Compared against what is left after the prefix: `8 + length` wraps for
-	// a garbage length near 2^32 and would pass.
-	if (cbProtoHdr == 0 || cbProtoHdr > cbBuf - sizeof(MsgHdr))
-	{
-		return;
-	}
-
-	CMsgProtoBufHeader hdr;
-	if (hdr.ParseFromArray(pBuf + sizeof(MsgHdr), cbProtoHdr) && hdr.has_target_job_name())
-	{
-		if (g_config.extendedLogging.get())
-			g_pLog->debug("BRouteMsgToJob service method response: %s\n", hdr.target_job_name().c_str());
-		if (fnvHash(hdr.target_job_name().c_str()) != kHashGetManifestRequestCode)
-		{
-			return;
-		}
-	}
-	else
-	{
-		return;
-	}
-
-	const uint32_t bodyOffset = sizeof(MsgHdr) + cbProtoHdr;
-	// Feed the donor's own outstanding request-code sends (owned depots) so it
-	// can share the minted codes. Manifests are staged from the archive, so no
-	// code is injected into Steam's response and the message routes through
-	// unchanged.
-	resolveDonorResponse(jobIdTarget, hdr, pBuf + bodyOffset, cbBuf - bodyOffset);
-}
-
-bool hkBRouteMsgToJob(void* pJobMgr, void* arg2, void* pMsg, void* pJob)
-{
-	try
-	{
-		observeRoutedMessage(pMsg, pJob);
-	}
-	catch (...)
-	{
-		static std::atomic<bool> noted{false};
-		noteHookFailure(noted, "BRouteMsgToJob");
-	}
-	return Hooks::CJobMgr_BRouteMsgToJob.tramp.fn(pJobMgr, arg2, pMsg, pJob);
 }
 
 // Our side of BYldRequestDepotManifest: stage the manifest Steam is about to

@@ -30,8 +30,6 @@ namespace ManifestCode
 	                               uint8_t* pubData,
 	                               uint32_t cubData);
 
-
-	bool hkBRouteMsgToJob(void* pJobMgr, void* arg2, void* pMsg, void* pJob);
 	// A ServiceMethodResponse from the CM. Resolves the donor's request-code
 	// jobs; returns true when the packet answered one of them.
 	bool recvServiceMethodResponse(CNetPacket* pkt);
