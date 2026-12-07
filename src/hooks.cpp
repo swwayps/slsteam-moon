@@ -1251,9 +1251,42 @@ static bool hkClientUser_GetEncryptedAppTicket(void* pClientUser, void* pTicket,
 
 static bool hkClientUser_GetLegacyCDKey(void* pClientUser, AppId_t appId, char* pChKey, uint32_t keySize)
 {
-	Apps::getLegacyCDKey(appId);
+	const bool success = Hooks::IClientUser_GetLegacyCDKey.originalFn.fn(pClientUser, appId, pChKey, keySize);
 
-	return Hooks::IClientUser_GetLegacyCDKey.originalFn.fn(pClientUser, appId, pChKey, keySize);
+	LOG_DEBUG
+	(
+		"%s(%p, %u, %u) -> %u\n",
+		Hooks::IClientUser_GetLegacyCDKey.name.c_str(),
+		pClientUser,
+		appId,
+		keySize,
+		success
+	);
+
+	Apps::setLegacyCDKey(appId, success ? pChKey : nullptr);
+
+	return success;
+}
+
+static void hkClientUser_RequestLegacyCDKey(void* pClientUser, AppId_t appId)
+{
+	LOG_DEBUG
+	(
+		"%s(%p, %u)\n",
+		Hooks::IClientUser_RequestLegacyCDKey.name.c_str(),
+		pClientUser,
+		appId
+	);
+
+	Apps::setLegacyCDKey(appId);
+
+	// Only forward to Steam for natively licensed or non-managed apps;
+	// managed apps without a native license never receive a CM response.
+	if (!(g_config.isAddedAppId(appId) || Apps::isAddedAppDlcId(appId)) ||
+	    StatsPolicy::hasNativeLicense(appId))
+	{
+		Hooks::IClientUser_RequestLegacyCDKey.originalFn.fn(pClientUser, appId);
+	}
 }
 
 static uint8_t hkClientUser_IsUserSubscribedAppInTicket(void* pClientUser, uint64_t steamId, AppId_t appId)
@@ -1443,6 +1476,7 @@ namespace Hooks
 	VFTHook<IClientUser_GetEncryptedAppTicket_t> IClientUser_GetEncryptedAppTicket("IClientUser::GetEncryptedAppTicket");
 	VFTHook<IClientUser_GetLegacyCDKey_t> IClientUser_GetLegacyCDKey;
 	VFTHook<IClientUser_GetSteamId_t> IClientUser_GetSteamId;
+	VFTHook<IClientUser_RequestLegacyCDKey_t> IClientUser_RequestLegacyCDKey;
 
 	VFTHook<IClientUtils_GetAppId_t> IClientUtils_GetAppId("IClientUtils::GetAppId");
 	VFTHook<IClientUtils_GetOfflineMode_t> IClientUtils_GetOfflineMode("IClientUtils::GetOfflineMode");
@@ -1521,6 +1555,7 @@ void Hooks::placeVFTHooks()
 			IClientUser_GetEncryptedAppTicket.setup(vft, VFTIndexes::IClientUser::GetEncryptedAppTicket, hkClientUser_GetEncryptedAppTicket);
 			IClientUser_GetLegacyCDKey.setup(vft, VFTIndexes::IClientUser::GetLegacyCDKey, hkClientUser_GetLegacyCDKey);
 			IClientUser_GetSteamId.setup(vft, VFTIndexes::IClientUser::GetSteamID, hkClientUser_GetSteamId);
+			IClientUser_RequestLegacyCDKey.setup(vft, VFTIndexes::IClientUser::RequestLegacyCDKey, hkClientUser_RequestLegacyCDKey);
 			IClientUser_BLoggedOn.place();
 			IClientUser_BUpdateAppOwnershipTicket.place();
 			IClientUser_GetAppOwnershipTicketExtendedData.place();
@@ -1528,6 +1563,7 @@ void Hooks::placeVFTHooks()
 			IClientUser_GetEncryptedAppTicket.place();
 			IClientUser_GetLegacyCDKey.place();
 			IClientUser_GetSteamId.place();
+			IClientUser_RequestLegacyCDKey.place();
 			g_pLog->debug("IClientUser->vft at %p\n", static_cast<void*>(vft->vtable));
 		}
 		{
@@ -1851,6 +1887,7 @@ void Hooks::remove()
 	IClientUser_GetLegacyCDKey.remove();
 	IClientUser_GetSteamId.remove();
 	IClientUser_IsUserSubscribedAppInTicket.remove();
+	IClientUser_RequestLegacyCDKey.remove();
 
 	if (serverDialogHookReady)
 	{

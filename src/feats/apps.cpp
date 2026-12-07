@@ -422,7 +422,7 @@ std::string Apps::makeLegacyCDKey(uint32_t accountId, uint32_t appId)
 	return key;
 }
 
-void Apps::getLegacyCDKey(uint32_t appId)
+void Apps::setLegacyCDKey(uint32_t appId, const char* currentKey)
 {
 	// Package 0 makes every managed app read as subscribed, so Steam's own
 	// answer cannot tell them from a real license. Only managed apps and their
@@ -453,7 +453,17 @@ void Apps::getLegacyCDKey(uint32_t appId)
 		LOG_DEBUG("Generated random key %s for %u\n", newKey.c_str(), appId);
 	}
 
+	// Recursion prevention for GetLegacyCDKey
+	if (currentKey && newKey == currentKey)
+	{
+		return;
+	}
+
 	const auto clientUser = user->getClientUser();
+	if (clientUser == nullptr)
+	{
+		return;
+	}
 
 	//Wrapper function for CUser::SetLegacyCDKey, which gets called
 	//from CCMInterface when a legacy cd key packet arrives

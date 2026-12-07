@@ -12,6 +12,7 @@ class IClientUser;
 enum class ECallbackType : uint32_t
 {
 	LicensesUpdate_t = 0x7d,
+	LegacyCDKeyReceived_t = 0xf906e,
 	AppOwnershipTicketReceived_t = 0xf907c
 };
 
@@ -20,6 +21,13 @@ SDK_Struct AppOwnershipTicketReceived_t
 	EResult result;
 	uint32_t appId;
 };
+
+SDK_Struct LegacyCDKeyRegistered_t
+{
+	EResult result;			//0x0
+	AppId_t appId;			//0x4
+	char key[0x200];		//0x8
+}; //0x208
 
 SDK_Struct AppOwnershipInfo_t {
     AppId_t subId;
