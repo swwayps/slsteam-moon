@@ -6,6 +6,7 @@
 #include "../src/globals.hpp"
 #include "../src/log.hpp"
 #include "../src/sdk/CProtoBufMsgBase.hpp"
+#include "base64/base64.hpp"
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -69,15 +70,50 @@ int main()
 	CMsgClientRequestEncryptedAppTicketResponse encrypted;
 	encrypted.set_app_id(43);
 	encrypted.set_eresult(1);
+	encrypted.mutable_encrypted_app_ticket()->set_ticket_version_no(2);
+	encrypted.mutable_encrypted_app_ticket()->set_encrypted_ticket("v2-payload");
 	CHECK(Ticket::saveEncryptedTicketToCache(&encrypted), "an encrypted ticket is saved");
 	const std::string encryptedPath = Ticket::getEncryptedTicketPath(43);
 	const std::string savedEncrypted = readAll(encryptedPath);
-	encrypted.mutable_encrypted_app_ticket()->set_ticket_version_no(2);
+	CHECK(savedEncrypted.find("version: 2") != std::string::npos,
+	      "saved encrypted ticket records cache version 2");
 	encrypted.mutable_encrypted_app_ticket()->set_encrypted_ticket(std::string(64, 'x'));
 	CHECK(!saveOverLimit([&] { return Ticket::saveEncryptedTicketToCache(&encrypted); }),
 	      "a failed encrypted ticket write is reported");
 	CHECK(!savedEncrypted.empty() && readAll(encryptedPath) == savedEncrypted,
 	      "a failed encrypted ticket write leaves the saved file intact");
+
+	// Reload the v2 encrypted ticket from disk and verify recvEncryptedAppTicket.
+	Ticket::encryptedTicketMap.erase(43);
+	CMsgClientRequestEncryptedAppTicketResponse v2Reply;
+	v2Reply.set_app_id(43);
+	v2Reply.set_eresult(15);
+	CHECK(Ticket::recvEncryptedAppTicket(&v2Reply)
+	      && v2Reply.eresult() == 1
+	      && v2Reply.encrypted_app_ticket().ticket_version_no() == 2
+	      && v2Reply.encrypted_app_ticket().encrypted_ticket() == "v2-payload",
+	      "version 2 encrypted ticket loads from disk and sets eresult OK");
+
+	// Legacy v1 encrypted ticket (no version key) still loads for backward compatibility.
+	CMsgClientRequestEncryptedAppTicketResponse v1Source;
+	v1Source.set_app_id(44);
+	v1Source.set_eresult(1);
+	v1Source.mutable_encrypted_app_ticket()->set_ticket_version_no(1);
+	v1Source.mutable_encrypted_app_ticket()->set_encrypted_ticket("v1-payload");
+	{
+		const std::string v1Path = Ticket::getEncryptedTicketPath(44);
+		std::ofstream out(v1Path, std::ios::binary | std::ios::trunc);
+		out << "steamId: 76561198000000001\nencryptedTicket: "
+		    << base64::to_base64(v1Source.SerializeAsString()) << "\n";
+	}
+	CMsgClientRequestEncryptedAppTicketResponse v1Reply;
+	v1Reply.set_app_id(44);
+	v1Reply.set_eresult(15);
+	CHECK(Ticket::recvEncryptedAppTicket(&v1Reply)
+	      && v1Reply.eresult() == 1
+	      && v1Reply.encrypted_app_ticket().ticket_version_no() == 1
+	      && v1Reply.encrypted_app_ticket().encrypted_ticket() == "v1-payload",
+	      "legacy version 1 encrypted ticket without version field still loads");
 
 	// No connectPipe check: the x86-64 port has no per-pipe process map.
 	const std::string log = readAll(logPath);

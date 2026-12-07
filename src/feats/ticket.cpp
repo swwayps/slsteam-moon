@@ -220,6 +220,10 @@ Ticket::SavedTicket Ticket::getCachedEncryptedTicket(uint32_t appId)
 			//)
 			base64::from_base64(node["encryptedTicket"].as<std::string>())
 		);
+		if (node["version"])
+		{
+			ticket.version = node["version"].as<uint32_t>();
+		}
 	}
 	catch (const std::exception& e)
 	{
@@ -239,7 +243,7 @@ bool Ticket::saveEncryptedTicketToCache(CMsgClientRequestEncryptedAppTicketRespo
 
 	LOG_DEBUG("Saving encrypted ticket for %u...\n", appId);
 
-	auto bytes = resp->SerializeAsString();
+	auto bytes = resp->encrypted_app_ticket().SerializeAsString();
 
 	std::lock_guard<std::mutex> lock(cacheMutex);
 	if (invalidatedApps.contains(appId)) return false;
@@ -251,6 +255,8 @@ bool Ticket::saveEncryptedTicketToCache(CMsgClientRequestEncryptedAppTicketRespo
 	node << YAML::Key << "encryptedTicket";
 	//node << YAML::Value << YAML::EncodeBase64(reinterpret_cast<const unsigned char*>(bytes.c_str()), bytes.size());
 	node << YAML::Value << base64::to_base64(bytes);
+	node << YAML::Key << "version";
+	node << YAML::Value << 2;
 	node << YAML::EndMap;
 
 	const auto path = getEncryptedTicketPath(appId);
@@ -261,6 +267,7 @@ bool Ticket::saveEncryptedTicketToCache(CMsgClientRequestEncryptedAppTicketRespo
 	SavedTicket& ticket = encryptedTicketMap[appId];
 	ticket.steamId = g_currentSteamId;
 	ticket.ticket = bytes;
+	ticket.version = 2;
 	return true;
 }
 
@@ -278,8 +285,23 @@ bool Ticket::recvEncryptedAppTicket(CMsgClientRequestEncryptedAppTicketResponse*
 		return false;
 	}
 
-	msg->ParseFromString(ticket.ticket);
-	g_pLog->debug("Using encryptedTicket_%u from disk\n", msg->app_id());
+	switch (ticket.version)
+	{
+		case 1:
+			msg->ParseFromString(ticket.ticket);
+			break;
+
+		case 2:
+			msg->mutable_encrypted_app_ticket()->ParseFromString(ticket.ticket);
+			msg->set_eresult(k_EResultOK);
+			break;
+
+		default:
+			g_pLog->warn("Ignoring encryptedTicket_%u with unsupported version %u\n", msg->app_id(), ticket.version);
+			return false;
+	}
+
+	g_pLog->debug("Using encryptedTicket_%u, version %u from disk\n", msg->app_id(), ticket.version);
 	return true;
 }
 
