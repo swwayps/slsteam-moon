@@ -181,9 +181,16 @@ static void setup()
 	// steam -> srt-client-container -> srt-bwrap -> pv-adverb -> steam. The
 	// first one only launches the container and must keep LD_AUDIT for it.
 	// Every other audited process (games, container tools) is left alone.
+	// A Flatpak Steam (e.g. Anatase's org.anatase.Steam) starts pressure-vessel
+	// as a Flatpak sub-sandbox, so the client keeps container=flatpak. Only the
+	// client inside the container has PRESSURE_VESSEL_RUNTIME; the launcher
+	// `steam` does not, so it still keeps LD_AUDIT for the container.
 	const char* container = std::getenv("container");
-	if (strcmp(proc.name, "steam") != 0
-	    || container == nullptr || strcmp(container, "pressure-vessel") != 0)
+	const bool inPressureVessel = container != nullptr
+	    && (strcmp(container, "pressure-vessel") == 0
+	        || (strcmp(container, "flatpak") == 0
+	            && std::getenv("PRESSURE_VESSEL_RUNTIME") != nullptr));
+	if (strcmp(proc.name, "steam") != 0 || !inPressureVessel)
 	{
 		g_auditInactive.store(true, std::memory_order_release);
 		unload();
