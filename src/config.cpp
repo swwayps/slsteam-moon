@@ -415,14 +415,33 @@ bool CConfig::init()
 			g_pLog->warn("Config watcher: no Steam root; adding a game will need "
 			             "a Steam restart\n");
 		}
-
-		if (!watcher->start())
-		{
-			g_pLog->warn("Config watcher: watcher thread did not start; every "
-			             "change will need a Steam restart\n");
-		}
 	}
 
+	return true;
+}
+
+bool CConfig::startWatcher()
+{
+	if (watcherStarted.load(std::memory_order_acquire))
+	{
+		return true;
+	}
+	std::lock_guard<std::mutex> lock(watcherMu);
+	if (watcherStarted.load(std::memory_order_relaxed))
+	{
+		return true;
+	}
+	if (!watcher)
+	{
+		return false;
+	}
+	if (!watcher->start())
+	{
+		g_pLog->warn("Config watcher: watcher thread did not start; every "
+		             "change will need a Steam restart\n");
+		return false;
+	}
+	watcherStarted.store(true, std::memory_order_release);
 	return true;
 }
 
@@ -431,7 +450,9 @@ CConfig::~CConfig()
 	if (watcher)
 	{
 		delete watcher;
+		watcher = nullptr;
 	}
+	watcherStarted.store(false, std::memory_order_relaxed);
 }
 
 void CConfig::setError(const ELoadError err, const char* keyName)

@@ -418,6 +418,7 @@ bool enqueueRawCacheItems(std::vector<RawCacheItem> items)
 void queueCallbackRepairs(const std::string& appinfoVdfPath,
                           std::vector<AppInfoProvision::RefreshRequest> requests)
 {
+	(void)g_config.startWatcher();
 	const auto startupCacheRepairs = HotReload::takeMissingCacheRepairRequests();
 	requests.insert(requests.end(), startupCacheRepairs.begin(), startupCacheRepairs.end());
 	if (!requests.empty())
@@ -677,6 +678,7 @@ void recvChangesSinceResponse(CMsgClientPICSChangesSinceResponse* resp)
 				managedChanges, AppInfoProvision::RefreshReason::PicsChanges).requests,
 			suppressedManagedApps);
 	}
+	(void)g_config.startWatcher();
 	auto startupCacheRepairs = HotReload::takeMissingCacheRepairRequests();
 	refreshRequests.insert(
 		refreshRequests.end(), startupCacheRepairs.begin(),

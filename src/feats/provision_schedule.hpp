@@ -38,7 +38,8 @@ inline std::vector<std::uint32_t> selectRuntimePublishCandidates(
 			continue;
 		const bool localUpdate =
 			(request.reasons & (reasonMask(RefreshReason::HotAdd) |
-			                    reasonMask(RefreshReason::LocalInputs))) != 0;
+			                    reasonMask(RefreshReason::LocalInputs) |
+			                    reasonMask(RefreshReason::CacheRepair))) != 0;
 		const bool suppressedSynthetic =
 			synthetic.count(request.appId) != 0 &&
 			(request.reasons & (reasonMask(RefreshReason::PicsProductInfo) |
@@ -54,15 +55,28 @@ inline std::vector<std::uint32_t> selectRuntimePublishCandidates(
 
 enum class PreinitProvisionAction
 {
-	SynchronousProvision,
-	ColdFallbackThenSplice,
+	LocalCacheSpliceOnly,
 };
 
-inline PreinitProvisionAction preinitProvisionAction(bool asyncEnabled)
+inline PreinitProvisionAction preinitProvisionAction(bool /*asyncEnabled*/) noexcept
+{
+	// la_preinit() / setup() must stay 100% pure local disk & memory only
+	// (zero dlopen, zero network/DNS/libcurl, zero thread creation, zero
+	// system()) to remain safe under glibc 2.44 _dl_audit_preinit.
+	return PreinitProvisionAction::LocalCacheSpliceOnly;
+}
+
+enum class PostInitProvisionMode
+{
+	AsyncBackground,
+	SynchronousPostInit,
+};
+
+inline PostInitProvisionMode postInitProvisionMode(bool asyncEnabled) noexcept
 {
 	return asyncEnabled
-		? PreinitProvisionAction::ColdFallbackThenSplice
-		: PreinitProvisionAction::SynchronousProvision;
+		? PostInitProvisionMode::AsyncBackground
+		: PostInitProvisionMode::SynchronousPostInit;
 }
 
 // Resolve the config value and the optional field override. Invalid explicit

@@ -371,6 +371,71 @@ inline uint32_t dlcAppIdForDepot(const std::string& wire, uint32_t baseAppId,
 	return 0;
 }
 
+// True iff `wire` (a DLC's appinfo wire-text VDF) declares `depotId` as a
+// direct child object inside its `"depots"` block.
+inline bool wireHasDepot(const std::string& wire, uint32_t depotId)
+{
+	if (wire.empty() || depotId == 0) return false;
+	const std::string target = std::to_string(depotId);
+	auto findQuoteEnd = [&](std::size_t openQuote, std::size_t limit) -> std::size_t
+	{
+		bool escaped = false;
+		for (std::size_t i = openQuote + 1; i < limit; ++i)
+		{
+			if (escaped) { escaped = false; continue; }
+			if (wire[i] == '\\') { escaped = true; continue; }
+			if (wire[i] == '"') return i;
+		}
+		return std::string::npos;
+	};
+	std::size_t pos = 0;
+	while ((pos = wire.find("\"depots\"", pos)) != std::string::npos)
+	{
+		pos += 8;
+		const std::size_t nextQuote = wire.find('"', pos);
+		const std::size_t open = wire.find('{', pos);
+		if (open == std::string::npos) break;
+		if (nextQuote != std::string::npos && nextQuote < open) continue;
+		const std::size_t close = detail::matchingBrace(wire, open);
+		if (close == std::string::npos) break;
+
+		std::size_t cur = open + 1;
+		while (cur < close)
+		{
+			const std::size_t keyOpen = wire.find('"', cur);
+			if (keyOpen == std::string::npos || keyOpen >= close) break;
+			const std::size_t keyClose = findQuoteEnd(keyOpen, close);
+			if (keyClose == std::string::npos) break;
+			const std::string key =
+				wire.substr(keyOpen + 1, keyClose - (keyOpen + 1));
+			cur = keyClose + 1;
+			while (cur < close && (wire[cur] == ' ' || wire[cur] == '\t' ||
+			                       wire[cur] == '\r' || wire[cur] == '\n'))
+				++cur;
+			if (cur >= close) break;
+			if (wire[cur] == '{')
+			{
+				const std::size_t childClose = detail::matchingBrace(wire, cur);
+				if (childClose == std::string::npos || childClose > close) break;
+				if (key == target) return true;
+				cur = childClose + 1;
+			}
+			else if (wire[cur] == '"')
+			{
+				const std::size_t valClose = findQuoteEnd(cur, close);
+				if (valClose == std::string::npos) break;
+				cur = valClose + 1;
+			}
+			else
+			{
+				++cur;
+			}
+		}
+		pos = close + 1;
+	}
+	return false;
+}
+
 // Remove appids in `unsupported` from an extended.listofdlc value while
 // preserving the original order and every unrelated token.  This keeps the
 // ownership metadata consistent with pruneUnsupportedDepots(): advertising a

@@ -264,6 +264,82 @@ int main()
 		existingDlcAppinfo, metadataApps) == 1);
 	assert(readAll(existingDlcAppinfo) == existingDlcBefore);
 
+	// Upgrade-trap fix (#30): a metadata-only DLC entry in appinfo.vdf MUST be
+	// upgraded when a validated depot-bearing DLC record arrives, and recorded
+	// as a spliced entry so outgoing PICS filtering protects it. Conversely, an
+	// existing depot-bearing entry must never be overwritten by a different
+	// depot-bearing or metadata-only record.
+	{
+		const std::string dlcWithDepotsWire =
+			"\"appinfo\"\n{\n"
+			"\t\"appid\"\t\"2002\"\n"
+			"\t\"common\"\n\t{\n"
+			"\t\t\"name\"\t\"Phantom Liberty\"\n"
+			"\t\t\"type\"\t\"DLC\"\n"
+			"\t\t\"parent\"\t\"1001\"\n"
+			"\t}\n"
+			"\t\"depots\"\n\t{\n"
+			"\t\t\"2138331\"\n\t\t{\n"
+			"\t\t\t\"manifests\"\n\t\t\t{\n"
+			"\t\t\t\t\"public\"\n\t\t\t\t{\n"
+			"\t\t\t\t\t\"gid\"\t\"987654\"\n"
+			"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+			"\t}\n"
+			"}\n";
+		const std::string dlcMetadataOnlyWire =
+			"\"appinfo\"\n{\n"
+			"\t\"appid\"\t\"2002\"\n"
+			"\t\"common\"\n\t{\n"
+			"\t\t\"name\"\t\"Phantom Liberty\"\n"
+			"\t\t\"type\"\t\"DLC\"\n"
+			"\t\t\"parent\"\t\"1001\"\n"
+			"\t}\n"
+			"}\n";
+		const auto upgradeAppinfo = root + "/appcache/dlc-upgrade.vdf";
+		createEmptyAppInfo(upgradeAppinfo);
+		const std::vector<AppInfoVdf::MetadataApp> metaOnly{{
+			.appid = 2002,
+			.changeNumber = 80,
+			.sha = sha1Of(dlcMetadataOnlyWire),
+			.wireBuffer = dlcMetadataOnlyWire,
+		}};
+		assert(AppInfoVdf::injectValidatedMetadataApps(
+			upgradeAppinfo, metaOnly) == 1);
+		assert(!AppInfoVdf::hasSplicedEntry(2002));
+		assert(readAll(upgradeAppinfo).find("987654") == std::string::npos);
+
+		// Upgrade metadata-only -> depot-bearing via guarded path (live splice).
+		MetadataGuardState allowGuard;
+		allowGuard.allow = true;
+		const std::vector<AppInfoVdf::MetadataApp> withDepots{{
+			.appid = 2002,
+			.changeNumber = 81,
+			.sha = sha1Of(dlcWithDepotsWire),
+			.wireBuffer = dlcWithDepotsWire,
+		}};
+		assert(AppInfoVdf::injectValidatedMetadataAppsGuarded(
+			upgradeAppinfo, withDepots, &allowGuard, &metadataGuard) == 1);
+		const auto upgradedBytes = readAll(upgradeAppinfo);
+		assert(upgradedBytes.find("987654") != std::string::npos);
+		assert(AppInfoVdf::hasSplicedEntry(2002));
+		AppInfoVdf::commitLiveEntries({2002});
+		assert(AppInfoVdf::hasSplicedEntry(2002));
+		const auto held = AppInfoVdf::heldEntry(2002);
+		assert(held && held->changeNumber == 81);
+
+		// Refuses to downgrade depot-bearing entry back to metadata-only.
+		assert(AppInfoVdf::injectValidatedMetadataApps(
+			upgradeAppinfo, metaOnly) == 1);
+		assert(readAll(upgradeAppinfo) == upgradedBytes);
+
+		// Refuses to overwrite a Steam-supplied depot-bearing entry with a
+		// different depot-bearing record.
+		const std::string otherDepotsWire = wireFor(777777);
+		assert(AppInfoVdf::injectValidatedMetadataApps(
+			upgradeAppinfo, {{2002, 82, sha1Of(otherDepotsWire), otherDepotsWire}}) == 1);
+		assert(readAll(upgradeAppinfo) == upgradedBytes);
+	}
+
 	// A concurrent Steam writer wins the file identity race. The scoped path
 	// must not replace that file or create/overwrite its rollback snapshot.
 	const auto racedAppinfo = root + "/appcache/raced.vdf";

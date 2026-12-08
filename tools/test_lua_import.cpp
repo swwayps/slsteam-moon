@@ -62,6 +62,10 @@ int main()
 	const std::string key(64, 'a');
 	std::ofstream(steam + "/config/stplug-in/123.lua")
 		<< "addappid(123)\n"
+		<< "addappid(2138330)\n"
+		<< "addappid( 2138331 ) -- inline comment addappid(2138332)\n"
+		<< "-- addappid(2138333)\n"
+		<< "addappid(2138330)\n"
 		<< "addappid(99999999999, 1, \"" << key << "\")\n"
 		<< "addappid(124, 1, \"" << key << "\")\n"
 		<< "setManifestid(99999999999, \"1\")\n"
@@ -75,6 +79,9 @@ int main()
 	check(!depotKeyThrew, "an oversized depot id does not throw out of the key importer");
 	check(DepotKey::getCachedKey(124).key.size() == 32,
 	      "the key line after the oversized one still imports");
+	check(DepotKey::getDeclaredDlcIds(123) ==
+	          std::vector<uint32_t>({2138330, 2138331}),
+	      "bare addappid(<dlcId>) lines feed declared DLC ids while ignoring baseAppId and comments");
 
 	// A very long call line must not exhaust the stack: std::regex recurses
 	// once per character it consumes. Run in a child with Steam's 8 MiB stack.

@@ -27,6 +27,8 @@ int main()
 {
     using AppInfoProvision::CacheReadiness;
     using AppInfoProvision::asyncProvisionEnabled;
+    using AppInfoProvision::PostInitProvisionMode;
+    using AppInfoProvision::postInitProvisionMode;
     using AppInfoProvision::PreinitProvisionAction;
     using AppInfoProvision::preinitProvisionAction;
     using AppInfoProvision::RefreshReason;
@@ -35,11 +37,17 @@ int main()
     using AppInfoProvision::selectRuntimePublishCandidates;
 
     check(preinitProvisionAction(true) ==
-              PreinitProvisionAction::ColdFallbackThenSplice,
-          "async setup provisions only missing apps before the appinfo splice");
+              PreinitProvisionAction::LocalCacheSpliceOnly,
+          "async setup only splices already-cached pairs in la_preinit");
     check(preinitProvisionAction(false) ==
-              PreinitProvisionAction::SynchronousProvision,
-          "disabled async mode keeps the full synchronous setup pass");
+              PreinitProvisionAction::LocalCacheSpliceOnly,
+          "disabled async mode also keeps la_preinit strictly local-only");
+    check(postInitProvisionMode(true) ==
+              PostInitProvisionMode::AsyncBackground,
+          "post-init mode uses background worker when AsyncProvision is enabled");
+    check(postInitProvisionMode(false) ==
+              PostInitProvisionMode::SynchronousPostInit,
+          "post-init mode runs synchronously when AsyncProvision is disabled");
 
 
     check(asyncProvisionEnabled(true, nullptr),
@@ -53,10 +61,10 @@ int main()
     check(!asyncProvisionEnabled(true, "unexpected"),
           "invalid environment value fails closed");
 
-    const std::unordered_set<std::uint32_t> managed{420530, 555, 666, 777, 888};
+    const std::unordered_set<std::uint32_t> managed{420530, 555, 666, 777, 888, 901};
     const std::unordered_set<std::uint32_t> synthetic{420530, 999};
     const std::unordered_map<std::uint32_t, std::uint64_t> generations{
-        {420530, 1}, {555, 1}, {666, 2}, {777, 1}, {888, 1}, {999, 1}};
+        {420530, 1}, {555, 1}, {666, 2}, {777, 1}, {888, 1}, {901, 1}, {999, 1}};
     check(selectRuntimePublishCandidates(
               std::vector<RefreshRequest>{
                   {999, 0, 1, reasonMask(RefreshReason::PicsChanges), true, true},
@@ -64,11 +72,13 @@ int main()
                   {555, 0, 1, reasonMask(RefreshReason::PicsChanges), true, true},
                   {777, 0, 1, reasonMask(RefreshReason::HotAdd), true, true},
                   {888, 0, 1, reasonMask(RefreshReason::LocalInputs), true, true},
+                  {901, 0, 1, reasonMask(RefreshReason::CacheRepair), false, true},
+                  {901, 0, 1, reasonMask(RefreshReason::CacheRepair), false, false},
                   {666, 0, 1, reasonMask(RefreshReason::HotAdd), true, true},
                   {777, 0, 1, reasonMask(RefreshReason::HotAdd), true, false},
               }, managed, synthetic, generations) ==
-              std::vector<std::uint32_t>({777, 888, 420530}),
-          "runtime publication admits current local updates and suppressed synthetic PICS only");
+              std::vector<std::uint32_t>({777, 888, 901, 420530}),
+          "runtime publication admits current local updates, cold-start CacheRepair, and suppressed synthetic PICS only");
     if (failures != 0)
     {
         std::fprintf(stderr, "test_provision_schedule: %d failure(s)\n", failures);

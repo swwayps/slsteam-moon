@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <pthread.h>
 #include <string>
 #include <unordered_map>
@@ -154,6 +155,8 @@ public:
 
 	//Using incomplete class to avoid runtime linking errors
 	CFileWatcher* watcher;
+	std::atomic<bool> watcherStarted {false};
+	std::mutex watcherMu;
 
 	// The Lua plugin API's view of config.yaml. Only Lua code reads or writes
 	// it, under Lua::stateMutex.
@@ -172,6 +175,9 @@ public:
 	std::string getLuaAppIdsPath();
 	bool createFile();
 	bool init();
+	// Start the inotify watcher thread once after Steam has left LD_AUDIT
+	// la_preinit(). Thread-safe and idempotent.
+	bool startWatcher();
 
 	// Managed-app sources (unioned in loadSettings / hot-reload):
 	//   1. stplug-in/*.lua numeric filename stems

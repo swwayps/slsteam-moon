@@ -131,10 +131,12 @@ private:
 std::mutex g_cacheValidationMu;
 CacheValidationMemo g_cacheValidationMemo;
 
-// DLC classification of depots, per base app, for one pair identity.
+// DLC classification of depots, per base app, for one pair identity + DLC
+// metadata sidecar mtime.
 struct DepotDlcMemo
 {
 	cache::CacheValidationKey identity;
+	std::int64_t dlcMetaMtime = 0;
 	std::unordered_map<uint32_t, uint32_t> dlcByDepot;
 };
 std::mutex g_depotDlcMemoMu;
@@ -1914,14 +1916,17 @@ uint32_t provisionedDlcAppIdForDepot(uint32_t baseAppId, uint32_t depotId)
 {
 	if (!baseAppId || !depotId) return 0;
 	// The planner, BYld and the request-code observer ask about the same
-	// depots on every plan: answer repeats for an unchanged pair from memory,
-	// without the cache lock or a full buffer read.
+	// depots on every plan: answer repeats for an unchanged pair + sidecar
+	// mtime from memory, without the cache lock or a full buffer read.
 	cache::CacheValidationKey identity{};
 	if (!statBuffer(baseAppId, identity)) return 0;
+	const std::int64_t dlcMetaMtime = dlcMetadataCacheMtimeSecs(baseAppId);
 	{
 		std::lock_guard<std::mutex> lock(g_depotDlcMemoMu);
 		const auto found = g_depotDlcMemo.find(baseAppId);
-		if (found != g_depotDlcMemo.end() && found->second.identity == identity)
+		if (found != g_depotDlcMemo.end() &&
+		    found->second.identity == identity &&
+		    found->second.dlcMetaMtime == dlcMetaMtime)
 		{
 			const auto depot = found->second.dlcByDepot.find(depotId);
 			if (depot != found->second.dlcByDepot.end()) return depot->second;
@@ -1929,12 +1934,29 @@ uint32_t provisionedDlcAppIdForDepot(uint32_t baseAppId, uint32_t depotId)
 	}
 	std::string wire;
 	if (!readValidatedCacheBuffer(baseAppId, wire)) return 0;
-	const uint32_t dlcAppId = dlcAppIdForDepot(wire, baseAppId, depotId);
-	// Stored under the identity seen before the read: a pair replaced in
-	// between only costs one more read on the next query.
+	uint32_t dlcAppId = dlcAppIdForDepot(wire, baseAppId, depotId);
+	if (dlcAppId == 0 && dlcMetaMtime != 0)
+	{
+		DlcMetadata::CacheRecord record;
+		if (readValidatedDlcMetadataCache(baseAppId, 0, record))
+		{
+			for (const auto& app : record.apps)
+			{
+				if (app.appid != 0 && app.appid != baseAppId &&
+				    wireHasDepot(app.wireBuffer, depotId))
+				{
+					dlcAppId = app.appid;
+					break;
+				}
+			}
+		}
+	}
+	// Stored under the identity + sidecar mtime seen before the read: a pair
+	// or sidecar replaced in between only costs one more read on the next query.
 	std::lock_guard<std::mutex> lock(g_depotDlcMemoMu);
 	auto& entry = g_depotDlcMemo[baseAppId];
-	if (!(entry.identity == identity)) entry = {identity, {}};
+	if (!(entry.identity == identity) || entry.dlcMetaMtime != dlcMetaMtime)
+		entry = {identity, dlcMetaMtime, {}};
 	entry.dlcByDepot[depotId] = dlcAppId;
 	return dlcAppId;
 }
@@ -2120,11 +2142,14 @@ bool readValidatedDlcMetadataCache(
 	if (!DlcMetadata::cacheGenerationMatches(
 		record.baseGeneration, expectedGeneration, currentGeneration))
 		return false;
+	const auto hasDepotKey = [](std::uint32_t depotId) {
+		return !DepotKey::getCachedKey(depotId).key.empty();
+	};
 	for (const auto& app : record.apps)
 	{
 		std::string normalized;
 		if (!DlcMetadata::normalize(
-			app.wireBuffer, app.appid, baseAppId, normalized) ||
+			app.wireBuffer, app.appid, baseAppId, normalized, hasDepotKey) ||
 			normalized != app.wireBuffer) return false;
 		std::uint8_t digest[20]{};
 		Sha1::digest(
@@ -3278,28 +3303,26 @@ void enrichAndPublishDlcMetadata(
 		}
 	}
 
+	const auto hasDepotKey = [](std::uint32_t depotId) {
+		return !DepotKey::getCachedKey(depotId).key.empty();
+	};
 	for (auto& item : work)
 	{
 		if (item.cacheReady) continue;
-		item.fetchComplete = std::all_of(
-			item.candidates.begin(), item.candidates.end(),
-			[&](std::uint32_t candidate) {
-				return cmBuffers.count(candidate) != 0;
-			});
-		if (!item.fetchComplete)
-		{
-			g_pLog->info(
-				"AppInfoProvision: DLC metadata for base=%u was partial; completion remains pending\n",
-				item.record.baseAppId);
-			continue;
-		}
+		std::size_t missingCount = 0;
 		for (const std::uint32_t candidate : item.candidates)
 		{
 			const auto buffer = cmBuffers.find(candidate);
+			if (buffer == cmBuffers.end())
+			{
+				++missingCount;
+				item.record.rejectedAppIds.push_back(candidate);
+				continue;
+			}
 			std::string normalized;
-			if (buffer == cmBuffers.end() ||
-				!DlcMetadata::normalize(
-					buffer->second, candidate, item.record.baseAppId, normalized))
+			if (!DlcMetadata::normalize(
+				buffer->second, candidate, item.record.baseAppId, normalized,
+				hasDepotKey))
 			{
 				item.record.rejectedAppIds.push_back(candidate);
 				continue;
@@ -3315,8 +3338,31 @@ void enrichAndPublishDlcMetadata(
 				.wireBuffer = std::move(normalized),
 			});
 		}
+		std::sort(item.record.apps.begin(), item.record.apps.end(),
+		          [](const DlcMetadata::MetadataApp& a,
+		             const DlcMetadata::MetadataApp& b) {
+			          return a.appid < b.appid;
+		          });
 		std::sort(item.record.rejectedAppIds.begin(),
 		          item.record.rejectedAppIds.end());
+		// A successful CM batch may omit delisted or private DLC candidates
+		// (e.g. cosmetic lists with hundreds of entries).  Persist and publish
+		// all validated DLCs as long as the batch returned at least one valid
+		// candidate (or had no missing candidates).
+		item.fetchComplete = DlcMetadata::cmBatchCanPersist(
+			item.candidates.size(), item.record.apps.size(), missingCount);
+		if (!item.fetchComplete)
+		{
+			g_pLog->info(
+				"AppInfoProvision: DLC metadata for base=%u had no valid CM candidates (%zu missing); completion remains pending\n",
+				item.record.baseAppId, missingCount);
+		}
+		else if (missingCount > 0)
+		{
+			g_pLog->info(
+				"AppInfoProvision: DLC metadata for base=%u persisted %zu validated app(s) (%zu missing from CM)\n",
+				item.record.baseAppId, item.record.apps.size(), missingCount);
+		}
 	}
 
 	struct CompletedDlcMetadata
@@ -3423,10 +3469,12 @@ void enrichAndPublishDlcMetadata(
 			if (reloaded.status != AppInfoReload::Status::Loaded ||
 				reloaded.present != liveIds.size())
 			{
+				AppInfoVdf::dropStagedEntries(liveIds);
 				g_pLog->warn(
 					"AppInfoProvision: Steam rejected live DLC metadata reload; completion remains pending\n");
 				return;
 			}
+			AppInfoVdf::commitLiveEntries(liveIds);
 		}
 	}
 	std::size_t publishedBasesCount = 0;
@@ -3471,6 +3519,7 @@ bool startRefreshWorker(
 				[path, requests]
 				{
 					ScopedNotifySuppression suppression;
+					(void)CmClient::prepareForThreadedFetch();
 					BootProf::Span profile(g_pLog.get(), "provision.async");
 					(void)provisionRequestedApps(path, requests);
 				},
@@ -3524,7 +3573,17 @@ void refreshInBackground(
 	const std::string& appinfoVdfPath,
 	const std::vector<RefreshRequest>& requests)
 {
-	if (requests.empty() || !asyncProvisioningEnabled()) return;
+	if (requests.empty()) return;
+	if (!asyncProvisioningEnabled())
+	{
+		// AsyncProvision: no / SLSSTEAM_ASYNC_PROVISION=0 — run provisioning
+		// synchronously on this post-init runtime thread (never in la_preinit()).
+		ScopedNotifySuppression suppression;
+		(void)CmClient::prepareForThreadedFetch();
+		BootProf::Span profile(g_pLog.get(), "provision.sync_postinit");
+		(void)provisionRequestedApps(appinfoVdfPath, requests);
+		return;
+	}
 	std::vector<RefreshRequest> batch;
 	std::uint64_t token = 0;
 	{
@@ -3583,6 +3642,12 @@ DlcInjectionIds collectDlcAppIdsForAddedApps(bool* complete)
 
 	for (uint32_t appId : added)
 	{
+		for (uint32_t dlcId : DepotKey::getDeclaredDlcIds(appId))
+		{
+			if (dlcId == 0 || dlcId == appId || added.count(dlcId)) continue;
+			appendUnique(sources.advertised, advertisedSeen, dlcId);
+			advertisedWithContent.insert(dlcId);
+		}
 		if (terminalApps.count(appId) != 0) continue;
 		// Validate and retain the wire in one read. Reopening every pair after
 		// hashing/parsing it doubled startup I/O for large managed libraries.

@@ -86,6 +86,11 @@ namespace DepotKey
 	// included: the depots package 0 lists for the apps it holds.
 	std::vector<uint32_t> depotsForApps(const std::unordered_set<uint32_t>& appIds);
 
+	// DLC appids declared via bare 1-arg `addappid(<dlcId>)` lines in a
+	// managed base app's Lua script (excluding `baseAppId` itself and
+	// commented-out lines).  Returns sorted, deduplicated ids.
+	std::vector<uint32_t> getDeclaredDlcIds(uint32_t baseAppId);
+
 	// Importer for community-format Lua scripts.  Called at startup;
 	// scans `config/stplug-in/*.lua` (under Steam) and ingests every
 	// `addappid(depotId, 1, "<64 hex chars>")` into our cache, idempotently.

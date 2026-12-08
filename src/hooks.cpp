@@ -508,6 +508,7 @@ static uint32_t hkSteamEngine_ProcessIPCFrame(
 		try
 		{
 			Hooks::placeVFTHooks();
+			(void)g_config.startWatcher();
 			// IClientUtils calls define the owner IPC thread: owner work queued
 			// by watcher threads only runs inside a frame on that thread, so it
 			// is serialised with Steam's dispatcher.

@@ -381,6 +381,34 @@ int main()
 		CHECK(AppInfoProvision::dlcAppIdForDepot(
 		          siblingTag, 250900, 250901) == 0,
 		      "classify: a sibling depot cannot donate its dlcappid tag");
+
+		// A hasdepotsindlc DLC wire lists sibling depots (depotId != dlcAppId)
+		// inside its own `depots` block; wireHasDepot matches direct depot
+		// children only.
+		const std::string dlcOwnWire =
+			"\"appinfo\"\n{\n"
+			"\t\"appid\"\t\t\"2138330\"\n"
+			"\t\"depots\"\n\t{\n"
+			"\t\t\"branches\"\n\t\t{\n\t\t\t\"public\"\n\t\t\t{\n"
+			"\t\t\t\t\"buildid\"\t\t\"2138399\"\n\t\t\t}\n\t\t}\n"
+			"\t\t\"2138331\"\n\t\t{\n\t\t\t\"manifests\"\n\t\t\t{\n"
+			"\t\t\t\t\"public\"\n\t\t\t\t{\n\t\t\t\t\t\"gid\"\t\t\"1234\"\n"
+			"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+			"\t\t\"2138338\"\n\t\t{\n\t\t\t\"manifests\"\n\t\t\t{\n"
+			"\t\t\t\t\"public\"\n\t\t\t\t{\n\t\t\t\t\t\"gid\"\t\t\"5678\"\n"
+			"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+			"\t}\n"
+			"}\n";
+		CHECK(AppInfoProvision::wireHasDepot(dlcOwnWire, 2138338),
+		      "wireHasDepot: finds sibling audio depot in DLC wire");
+		CHECK(AppInfoProvision::wireHasDepot(dlcOwnWire, 2138331),
+		      "wireHasDepot: finds primary content depot in DLC wire");
+		CHECK(!AppInfoProvision::wireHasDepot(dlcOwnWire, 2138330),
+		      "wireHasDepot: does not match appid outside depots");
+		CHECK(!AppInfoProvision::wireHasDepot(dlcOwnWire, 2138399),
+		      "wireHasDepot: does not match nested scalar buildid");
+		CHECK(!AppInfoProvision::wireHasDepot(dlcOwnWire, 1091500),
+		      "wireHasDepot: does not match unrelated base appid");
 	}
 
 	// 16) The shipped config opts out of injecting storefront-only DLC by

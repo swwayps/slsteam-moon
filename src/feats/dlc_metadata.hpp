@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -78,15 +79,29 @@ inline bool publicationMatchesBase(
 			recordChangeNumber, recordSha, currentChangeNumber, currentSha);
 }
 
+// True when a successful CM batch may persist and publish the validated DLC
+// subset for one base app: either no candidates were needed, no candidates
+// were missing from CM, or at least one candidate normalized cleanly.
+inline bool cmBatchCanPersist(
+	std::size_t candidateCount,
+	std::size_t validatedCount,
+	std::size_t missingCount) noexcept
+{
+	return candidateCount == 0 || validatedCount > 0 || missingCount == 0;
+}
+
 // Validate one anonymous-CM record as a child of `baseAppId` and render the
-// metadata-only wire stored in Steam's appinfo cache.  The output contains
-// identity/common/extended data only; content, launch and manifest topology
-// never cross this boundary.
+// normalized wire stored in Steam's appinfo cache.  Identity/common/extended
+// data is always retained.  When `hasDepotKey` is provided, numeric content
+// depots with a cached key and non-empty public manifest (plus non-numeric
+// depot metadata such as `branches` and `baselanguages`) are preserved;
+// otherwise `depots` is omitted for metadata-only output.
 bool normalize(
 	const std::string& cmWire,
 	std::uint32_t requestedDlcAppId,
 	std::uint32_t baseAppId,
-	std::string& normalizedWire) noexcept;
+	std::string& normalizedWire,
+	const std::function<bool(std::uint32_t depotId)>& hasDepotKey = {}) noexcept;
 
 bool encodeCache(const CacheRecord& record, std::string& output) noexcept;
 bool decodeCache(const std::string& input, CacheRecord& record) noexcept;

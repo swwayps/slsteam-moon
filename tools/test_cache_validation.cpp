@@ -5,6 +5,7 @@
 #include "../src/config.hpp"
 #include "../src/feats/appinfo_provision.hpp"
 #include "../src/feats/appinfo_vdf.hpp"
+#include "../src/feats/depotkey.hpp"
 #include "../src/feats/dlc_metadata.hpp"
 #include "../src/feats/pics.hpp"
 #include "../src/log.hpp"
@@ -348,6 +349,85 @@ int main()
 			       ", splice " + std::to_string(spliced) + ", DLC " +
 			       std::to_string(normalizedOk) + ")").c_str());
 		}
+	}
+
+	// #27: owned base game with hasdepotsindlc=1 and sibling depot (depotId != dlcAppId)
+	// resolves dlcAppId through the validated DLC metadata sidecar and invalidates
+	// g_depotDlcMemo when the sidecar is updated.
+	{
+		constexpr uint32_t baseApp = 1091500;
+		constexpr uint32_t dlcApp = 2138330;
+		constexpr uint32_t siblingDepot = 2138338;
+		g_config.managedAppIds.set({baseApp});
+		g_config.addedAppIds.set({baseApp});
+
+		const std::string baseWire =
+			"\"appinfo\"\n{\n"
+			"\t\"appid\"\t\"1091500\"\n"
+			"\t\"extended\"\n\t{\n"
+			"\t\t\"listofdlc\"\t\"2138330\"\n"
+			"\t}\n"
+			"\t\"depots\"\n\t{\n"
+			"\t\t\"hasdepotsindlc\"\t\"1\"\n"
+			"\t\t\"1091501\"\n\t\t{\n"
+			"\t\t\t\"manifests\"\n\t\t\t{\n"
+			"\t\t\t\t\"public\"\n\t\t\t\t{\n"
+			"\t\t\t\t\t\"gid\"\t\"100001\"\n"
+			"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+			"\t}\n"
+			"}\n";
+		replaceFile(cache + "/picsbuffer_1091500.bin", baseWire);
+		replaceFile(cache + "/picsbuffer_1091500.yaml", metadataFor(baseWire, baseApp));
+		CHECK(AppInfoProvision::provisionedDlcAppIdForDepot(baseApp, siblingDepot) == 0,
+		      "before DLC metadata sidecar exists, sibling depot resolves to 0");
+
+		CHECK(DepotKey::saveKeyToCache(baseApp, siblingDepot, std::string(32, 'K'), true),
+		      "save managed key for hasdepotsindlc sibling depot");
+		const std::string dlcRaw =
+			"\"appinfo\"\n{\n"
+			"\t\"appid\"\t\"2138330\"\n"
+			"\t\"common\"\n\t{\n"
+			"\t\t\"name\"\t\"Phantom Liberty\"\n"
+			"\t\t\"type\"\t\"DLC\"\n"
+			"\t\t\"parent\"\t\"1091500\"\n"
+			"\t}\n"
+			"\t\"extended\"\n\t{\n"
+			"\t\t\"dlcforappid\"\t\"1091500\"\n"
+			"\t}\n"
+			"\t\"depots\"\n\t{\n"
+			"\t\t\"2138338\"\n\t\t{\n"
+			"\t\t\t\"manifests\"\n\t\t\t{\n"
+			"\t\t\t\t\"public\"\n\t\t\t\t{\n"
+			"\t\t\t\t\t\"gid\"\t\"200002\"\n"
+			"\t\t\t\t\t\"size\"\t\"4096\"\n"
+			"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+			"\t}\n"
+			"}\n";
+		std::string dlcNorm;
+		CHECK(DlcMetadata::normalize(dlcRaw, dlcApp, baseApp, dlcNorm,
+		      [](uint32_t d) { return !DepotKey::getCachedKey(d).key.empty(); }),
+		      "normalize sibling-depot DLC wire");
+		uint8_t baseDigest[20]{};
+		AppInfoProvision::sha1Bytes(baseWire.data(), baseWire.size(), baseDigest);
+		uint8_t dlcDigest[20]{};
+		AppInfoProvision::sha1Bytes(dlcNorm.data(), dlcNorm.size(), dlcDigest);
+		DlcMetadata::CacheRecord sidecar;
+		sidecar.baseAppId = baseApp;
+		sidecar.baseGeneration = 0;
+		sidecar.baseChangeNumber = 7;
+		sidecar.baseSha.assign(reinterpret_cast<const char*>(baseDigest), 20);
+		sidecar.apps.push_back({
+			dlcApp, 10,
+			std::string(reinterpret_cast<const char*>(dlcDigest), 20),
+			dlcNorm,
+		});
+		std::string encoded;
+		CHECK(DlcMetadata::encodeCache(sidecar, encoded), "encode sibling-depot DLC sidecar");
+		replaceFile(cache + "/dlcmetadata_1091500.yaml", encoded);
+		CHECK(AppInfoProvision::provisionedDlcAppIdForDepot(baseApp, siblingDepot) == dlcApp,
+		      "sibling depot resolves to owning DLC appid via validated DLC metadata sidecar");
+		CHECK(DepotKey::manifestInManagedScope(baseApp, siblingDepot),
+		      "unowned hasdepotsindlc sibling depot under base app enters managed scope");
 	}
 
 	if (g_failures == 0) std::printf("\nall cache validation checks passed\n");

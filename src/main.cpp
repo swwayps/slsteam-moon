@@ -211,6 +211,9 @@ static void setup()
 		unload();
 		return;
 	}
+	// Never invoke system() (notify-send) during LD_AUDIT la_preinit: glibc 2.44
+	// aborts on loader/allocator/thread mutations while _dl_audit_preinit is active.
+	ScopedNotifySuppression preinitSuppress;
 	BootProf::Span setupProfile(g_pLog.get(), "setup");
 
 	// Every auditor namespace gets its own copy of these statics. A secondary
@@ -371,27 +374,14 @@ static void setup()
 		}
 	}
 
-	// Splice cached PICS buffers into appcache/appinfo.vdf before Steam
-	// opens the file. CM refreshes for already-provisioned apps are not on
-	// this path when AsyncProvision is enabled; PICS recv starts that worker
-	// from a real Steam worker thread. A missing cache pair is the exception:
-	// provision it synchronously here before the splice so the first restart
-	// sees the appinfo entry in Steam's initial in-memory cache.
+	// Splice already-validated cached PICS buffers into appcache/appinfo.vdf
+	// before Steam opens the file. setup() runs inside LD_AUDIT la_preinit(),
+	// so it must perform ONLY pure local filesystem & memory operations:
+	// ZERO dlopen (libcurl/libz), ZERO network/DNS/CM provisioning, ZERO
+	// thread creation, and ZERO system(). Un-cached cold-start apps are queued
+	// by HotReload::initialize() and provisioned post-init on the first PICS
+	// callback (refreshInBackground).
 	{
-		const bool asyncProvision = AppInfoProvision::asyncProvisioningEnabled();
-
-		// Loading libcurl's TLS dependency tree from the first PICS worker
-		// callback can crash the 32-bit Steam client. Warm it up here while
-		// setup() still owns the safe preinit call stack; the callback then
-		// only reuses already-resolved function pointers. This intentionally
-		// depends neither on appinfo.vdf being discoverable nor on managed apps
-		// existing: a later hot-add starts the same worker, and the PICS
-		// callback must never be the first libcurl loader.
-		if (!CmClient::prepareForThreadedFetch())
-		{
-			g_pLog->warn("CmClient: unable to preload libcurl before PICS worker\n");
-		}
-
 		// Runtime provisioning defers Proton mappings because Steam's live
 		// ConfigStore writers do not participate in our advisory lock. Apply
 		// the pending set now, while setup() still owns the preinit window.
@@ -400,10 +390,10 @@ static void setup()
 		const auto candidate = AppInfoVdf::findExistingPath();
 		if (candidate.empty())
 		{
-			// Provisioning, the appinfo splice and the DLC metadata splice all
-			// live inside this block, so an undiscoverable appinfo.vdf silently
-			// skipped every step that makes a managed app visible. Steam has not
-			// been bootstrapped (no appcache yet) or its root is not one of the
+			// The appinfo splice and DLC metadata splice both live inside this
+			// block, so an undiscoverable appinfo.vdf silently skipped every
+			// step that makes a managed app visible. Steam has not been
+			// bootstrapped (no appcache yet) or its root is not one of the
 			// supported layouts; either way the user needs to know why nothing
 			// happened.
 			g_pLog->warn(
@@ -412,29 +402,7 @@ static void setup()
 		}
 		else
 		{
-			const auto preinitAction =
-			    AppInfoProvision::preinitProvisionAction(asyncProvision);
-			if (preinitAction ==
-			    AppInfoProvision::PreinitProvisionAction::SynchronousProvision)
-			{
-				// Async provisioning is off (AsyncProvision: no or
-				// SLSSTEAM_ASYNC_PROVISION=0): refresh every managed app
-				// before the splice.
-				DepotKey::importLuaScripts();
-				BootProf::Span provisionProfile(g_pLog.get(), "provision.sync_preinit");
-				AppInfoProvision::provisionAllAddedApps();
-			}
-			else
-			{
-				// Async mode still keeps the genuine first-run path synchronous,
-				// but only for apps without a complete validated cache pair. This
-				// is deliberately before the appinfo splice: writing the pair from
-				// PICS after Steam has loaded appinfo would require a second restart.
-				DepotKey::importLuaScripts();
-				BootProf::Span provisionProfile(g_pLog.get(), "provision.cold_preinit");
-				const auto startupCandidates = g_config.managedAppIds.get();
-				AppInfoProvision::provisionColdStartApps(startupCandidates);
-			}
+			DepotKey::importLuaScripts();
 
 			BootProf::Span spliceProfile(g_pLog.get(), "appinfo.splice_preinit");
 			AppInfoVdf::injectAllCached(candidate);

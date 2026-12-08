@@ -111,6 +111,20 @@ int main()
 	      "explicit base context wins over a shared catalog entry");
 	CHECK(DepotKey::manifestContentAppId(0, 0, 2780810, 0) == 2780810,
 	      "catalog content is used when the request has no app context");
+	// Owned base game (1091500) + hasdepotsindlc sibling depot (2138338 != 2138330):
+	// once provisionedDlcAppIdForDepot resolves depotDlcAppId=2138330,
+	// manifestContentAppId attributes it to the DLC so an unowned DLC stays in
+	// managed scope while a natively owned DLC stays on Steam's path.
+	CHECK(DepotKey::manifestContentAppId(1091500, 1091500, 1091500, 2138330) == 2138330,
+	      "hasdepotsindlc sibling depot resolves to its owning DLC appid");
+	CHECK(depotInManifestScope(/*appIsAddedApp=*/true, /*depotIsAddedApp=*/false,
+	                           /*depotKeyIsManaged=*/true, /*depotHasPin=*/false,
+	                           /*contentHasNativeLicense=*/false),
+	      "unowned hasdepotsindlc sibling depot under owned base stays in managed scope");
+	CHECK(!depotInManifestScope(/*appIsAddedApp=*/true, /*depotIsAddedApp=*/false,
+	                            /*depotKeyIsManaged=*/true, /*depotHasPin=*/false,
+	                            /*contentHasNativeLicense=*/true),
+	      "natively owned hasdepotsindlc sibling depot stays on Steam's manifest path");
 
 	// The managed flag is STICKY across catalog writes.  A depot first
 	// imported from a Lua script (managed) must stay managed even when Steam

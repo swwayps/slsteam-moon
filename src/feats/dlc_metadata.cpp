@@ -3,6 +3,7 @@
 #include "dlc_metadata.hpp"
 
 #include "dlcids.hpp"
+#include "emptydepot.hpp"
 #include "kvtext.hpp"
 
 #include "../ascii.hpp"
@@ -30,6 +31,19 @@ bool parseAppId(const YAML::Node& node, std::uint32_t& output)
 		parsed.ptr == value.data() + value.size() && output != 0;
 }
 
+bool isNumericKey(const std::string& key, std::uint32_t& depotId)
+{
+	depotId = 0;
+	if (key.empty()) return false;
+	for (char c : key)
+		if (c < '0' || c > '9') return false;
+	const auto parsed = std::from_chars(
+		key.data(), key.data() + key.size(), depotId);
+	if (parsed.ec != std::errc{} || parsed.ptr != key.data() + key.size())
+		depotId = 0;
+	return true;
+}
+
 std::string lower(std::string value)
 {
 	for (char& character : value)
@@ -43,7 +57,8 @@ bool normalize(
 	const std::string& cmWire,
 	std::uint32_t requestedDlcAppId,
 	std::uint32_t baseAppId,
-	std::string& normalizedWire) noexcept
+	std::string& normalizedWire,
+	const std::function<bool(std::uint32_t depotId)>& hasDepotKey) noexcept
 {
 	normalizedWire.clear();
 	if (cmWire.empty() || requestedDlcAppId == 0 || baseAppId == 0 ||
@@ -92,6 +107,39 @@ bool normalize(
 		if (extended && extended.IsMap())
 			safe["extended"] = YAML::Clone(extended);
 
+		if (hasDepotKey)
+		{
+			const YAML::Node depots = body["depots"];
+			if (depots && depots.IsMap())
+			{
+				YAML::Node safeDepots(YAML::NodeType::Map);
+				bool keptAnyDepot = false;
+				for (const auto& entry : depots)
+				{
+					if (!entry.first.IsScalar()) continue;
+					const std::string key = entry.first.as<std::string>("");
+					if (key.empty()) continue;
+					std::uint32_t depotId = 0;
+					if (isNumericKey(key, depotId))
+					{
+						if (depotId != 0 && entry.second && entry.second.IsMap() &&
+							!AppInfoProvision::depotPublicManifestIsEmpty(entry.second) &&
+							hasDepotKey(depotId))
+						{
+							safeDepots[key] = YAML::Clone(entry.second);
+							keptAnyDepot = true;
+						}
+					}
+					else
+					{
+						safeDepots[key] = YAML::Clone(entry.second);
+					}
+				}
+				if (keptAnyDepot)
+					safe["depots"] = safeDepots;
+			}
+		}
+
 		normalizedWire = KvText::emitAppinfo(safe);
 		return true;
 	}
@@ -110,7 +158,7 @@ bool encodeCache(const CacheRecord& record, std::string& output) noexcept
 	{
 		YAML::Emitter emitter;
 		emitter << YAML::BeginMap
-			<< YAML::Key << "schema" << YAML::Value << 1
+			<< YAML::Key << "schema" << YAML::Value << 2
 			<< YAML::Key << "base_appid" << YAML::Value << record.baseAppId
 			<< YAML::Key << "base_generation" << YAML::Value
 			<< record.baseGeneration
@@ -159,7 +207,7 @@ bool decodeCache(const std::string& input, CacheRecord& record) noexcept
 	try
 	{
 		const YAML::Node root = YAML::Load(input);
-		if (!root.IsMap() || root["schema"].as<unsigned int>(0) != 1)
+		if (!root.IsMap() || root["schema"].as<unsigned int>(0) != 2)
 			return false;
 		record.baseAppId = root["base_appid"].as<std::uint32_t>(0);
 		record.baseGeneration = root["base_generation"].as<std::uint64_t>(0);

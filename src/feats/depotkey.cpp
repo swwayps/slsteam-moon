@@ -39,6 +39,7 @@
 #include <sys/stat.h>
 #include <sstream>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace DepotKey
@@ -54,6 +55,9 @@ bool g_managedDepotIndexReady = false;
 
 std::mutex g_pendingMu;
 std::map<uint32_t /*depotId*/, uint32_t /*appId*/> g_pendingReqs;
+
+std::mutex g_declaredDlcMu;
+std::unordered_map<uint32_t /*baseAppId*/, std::vector<uint32_t>> g_declaredDlcIds;
 
 bool g_startupDone = false;
 LuaScriptImportGate g_importGate;
@@ -459,6 +463,15 @@ std::vector<uint32_t> depotsForApps(const std::unordered_set<uint32_t>& appIds)
 	return out;
 }
 
+std::vector<uint32_t> getDeclaredDlcIds(uint32_t baseAppId)
+{
+	if (baseAppId == 0) return {};
+	std::lock_guard<std::mutex> lock(g_declaredDlcMu);
+	const auto it = g_declaredDlcIds.find(baseAppId);
+	if (it == g_declaredDlcIds.end()) return {};
+	return it->second;
+}
+
 
 namespace
 {
@@ -477,8 +490,12 @@ void importLuaScriptsFrom(const std::string& stplug)
 	static const std::regex addappidWithKeyRe(
 		"addappid\\s*\\(\\s*(\\d+)\\s*,\\s*\\d+\\s*,\\s*\"([0-9A-Fa-f]{64})\"\\s*\\)"
 	);
+	static const std::regex addappidBareRe(
+		"addappid\\s*\\(\\s*(\\d+)\\s*\\)"
+	);
 
 	const auto managedApps = g_config.managedAppIds.get();
+	std::unordered_map<uint32_t, std::vector<uint32_t>> nextDeclaredDlc;
 	int imported = 0;
 	std::error_code dirEc;
 	for (std::filesystem::directory_iterator it(stplug, dirEc), end;
@@ -497,8 +514,10 @@ void importLuaScriptsFrom(const std::string& stplug)
 		std::ifstream ifs(path);
 		if (!ifs.is_open()) continue;
 
+		std::set<uint32_t> fileDeclaredDlcs;
 		// Line-by-line so we can strip Lua comments (`-- ...`); a
-		// commented-out `--addappid(d,1,"key")` must NOT be imported.
+		// commented-out `--addappid(d,1,"key")` or `--addappid(dlc)` must
+		// NOT be imported.
 		std::string line;
 		while (std::getline(ifs, line))
 		{
@@ -513,27 +532,64 @@ void importLuaScriptsFrom(const std::string& stplug)
 			for (std::size_t at = line.find("addappid"); at != std::string::npos;
 			     at = line.find("addappid", at + 1))
 			{
-				std::smatch call;
-				if (!std::regex_search(line.cbegin() + at,
-				                       line.cbegin() + std::min(line.size(), at + 256),
-				                       call, addappidWithKeyRe,
-				                       std::regex_constants::match_continuous))
-					continue;
-				// The regex admits any digit run; skip an id that does not fit.
-				const std::string digits = call[1].str();
-				uint32_t depotId = 0;
-				if (std::from_chars(digits.data(), digits.data() + digits.size(),
-				                    depotId).ec != std::errc())
-					continue;
-				const std::string keyHex = call[2].str();
-				const std::string keyBin = hexToBytes(keyHex);
-				if (keyBin.size() != 32) continue;
-				if (saveKeyToCache(appIdGuess, depotId, keyBin, /*managed=*/true))
+				if (at > 0)
 				{
-					++imported;
+					const unsigned char prev = static_cast<unsigned char>(line[at - 1]);
+					const bool isIdent = (prev >= 'a' && prev <= 'z') ||
+					                     (prev >= 'A' && prev <= 'Z') ||
+					                     (prev >= '0' && prev <= '9') ||
+					                     prev == '_';
+					if (isIdent)
+						continue;
+				}
+				const auto windowBegin = line.cbegin() + at;
+				const auto windowEnd = line.cbegin() + std::min(line.size(), at + 256);
+				std::smatch call;
+				if (std::regex_search(windowBegin, windowEnd,
+				                      call, addappidWithKeyRe,
+				                      std::regex_constants::match_continuous))
+				{
+					// The regex admits any digit run; skip an id that does not fit.
+					const std::string digits = call[1].str();
+					uint32_t depotId = 0;
+					if (std::from_chars(digits.data(), digits.data() + digits.size(),
+					                    depotId).ec != std::errc())
+						continue;
+					const std::string keyHex = call[2].str();
+					const std::string keyBin = hexToBytes(keyHex);
+					if (keyBin.size() != 32) continue;
+					if (saveKeyToCache(appIdGuess, depotId, keyBin, /*managed=*/true))
+					{
+						++imported;
+					}
+					continue;
+				}
+				if (std::regex_search(windowBegin, windowEnd,
+				                      call, addappidBareRe,
+				                      std::regex_constants::match_continuous))
+				{
+					const std::string digits = call[1].str();
+					uint32_t dlcId = 0;
+					if (std::from_chars(digits.data(), digits.data() + digits.size(),
+					                    dlcId).ec != std::errc() ||
+					    dlcId == 0 || dlcId == appIdGuess)
+						continue;
+					fileDeclaredDlcs.insert(dlcId);
 				}
 			}
 		}
+		if (!fileDeclaredDlcs.empty())
+		{
+			auto& dst = nextDeclaredDlc[appIdGuess];
+			dst.insert(dst.end(), fileDeclaredDlcs.begin(), fileDeclaredDlcs.end());
+			std::sort(dst.begin(), dst.end());
+			dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+		}
+	}
+	if (!dirEc)
+	{
+		std::lock_guard<std::mutex> lock(g_declaredDlcMu);
+		g_declaredDlcIds = std::move(nextDeclaredDlc);
 	}
 	if (imported > 0)
 	{

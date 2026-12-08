@@ -124,8 +124,17 @@ int main()
 	             "Notifications: no");
 	std::ofstream(dir + "/config.yaml") << text;
 	check(g_config.init(), "config loads without luaappids.yaml");
-
+	// Watcher thread start is deferred out of init() (la_preinit safety).
 	std::size_t seen = publishCount();
+	replaceFile(dir + "/config.yaml", text);
+	check(!reloadedAfter(seen, std::chrono::milliseconds(400)),
+	      "init() does not start the watcher thread during preinit");
+	check(g_config.startWatcher(), "deferred startWatcher() starts the watcher thread");
+	check(g_config.startWatcher(), "startWatcher() is idempotent");
+	// Drain the queued inotify event written before startWatcher().
+	(void)reloadedAfter(seen, std::chrono::seconds(2));
+
+	seen = publishCount();
 	replaceFile(dir + "/library-added-times.txt", "unrelated\n");
 	check(!reloadedAfter(seen, std::chrono::milliseconds(800)),
 	      "an unrelated file in the config folder does not reload");

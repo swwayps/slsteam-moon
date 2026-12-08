@@ -146,6 +146,8 @@ int main()
 	std::string encoded;
 	check(DlcMetadata::encodeCache(record, encoded),
 		"validated metadata cache serializes");
+	check(encoded.find("schema: 2") != std::string::npos,
+		"metadata cache emits schema v2");
 	DlcMetadata::CacheRecord decoded;
 	check(DlcMetadata::decodeCache(encoded, decoded) &&
 		decoded.baseAppId == 1245620 && decoded.baseGeneration == 7 &&
@@ -155,10 +157,105 @@ int main()
 		decoded.apps[0].wireBuffer == normalized &&
 		decoded.rejectedAppIds == std::vector<std::uint32_t>({3655690}),
 		"validated metadata cache round-trips identity and wire bytes");
+	auto legacyV1 = encoded;
+	legacyV1.replace(legacyV1.find("schema: 2"), 9, "schema: 1");
+	check(!DlcMetadata::decodeCache(legacyV1, decoded),
+		"legacy schema v1 metadata cache is rejected for regeneration");
 	auto malformed = encoded;
 	malformed.replace(malformed.find("sha_b64:"), 8, "sha_bad:");
 	check(!DlcMetadata::decodeCache(malformed, decoded),
 		"metadata cache with missing SHA fails closed");
+
+	// Keyed hasdepotsindlc DLC: preserve keyed non-empty depots + metadata keys
+	// (branches, baselanguages), drop keyless and size-0 empty depots, and stay
+	// idempotent on re-normalization.
+	const std::string dlcWithDepots =
+		"\"appinfo\"\n{\n"
+		"\t\"appid\"\t\"2138330\"\n"
+		"\t\"common\"\n\t{\n"
+		"\t\t\"name\"\t\"Phantom Liberty\"\n"
+		"\t\t\"type\"\t\"DLC\"\n"
+		"\t\t\"parent\"\t\"1091500\"\n"
+		"\t}\n"
+		"\t\"extended\"\n\t{\n"
+		"\t\t\"dlcforappid\"\t\"1091500\"\n"
+		"\t}\n"
+		"\t\"depots\"\n\t{\n"
+		"\t\t\"baselanguages\"\t\"english\"\n"
+		"\t\t\"branches\"\n\t\t{\n"
+		"\t\t\t\"public\"\n\t\t\t{\n"
+		"\t\t\t\t\"buildid\"\t\"12345\"\n"
+		"\t\t\t}\n"
+		"\t\t}\n"
+		"\t\t\"2138331\"\n\t\t{\n"
+		"\t\t\t\"manifests\"\n\t\t\t{\n"
+		"\t\t\t\t\"public\"\n\t\t\t\t{\n"
+		"\t\t\t\t\t\"gid\"\t\"111111\"\n"
+		"\t\t\t\t\t\"size\"\t\"1048576\"\n"
+		"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+		"\t\t\"2138338\"\n\t\t{\n"
+		"\t\t\t\"manifests\"\n\t\t\t{\n"
+		"\t\t\t\t\"public\"\n\t\t\t\t{\n"
+		"\t\t\t\t\t\"gid\"\t\"222222\"\n"
+		"\t\t\t\t\t\"size\"\t\"2097152\"\n"
+		"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+		"\t\t\"2138339\"\n\t\t{\n"
+		"\t\t\t\"manifests\"\n\t\t\t{\n"
+		"\t\t\t\t\"public\"\n\t\t\t\t{\n"
+		"\t\t\t\t\t\"gid\"\t\"333333\"\n"
+		"\t\t\t\t\t\"size\"\t\"4096\"\n"
+		"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+		"\t\t\"2138340\"\n\t\t{\n"
+		"\t\t\t\"manifests\"\n\t\t\t{\n"
+		"\t\t\t\t\"public\"\n\t\t\t\t{\n"
+		"\t\t\t\t\t\"gid\"\t\"444444\"\n"
+		"\t\t\t\t\t\"size\"\t\"0\"\n"
+		"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+		"\t}\n"
+		"}\n";
+	const auto hasKey = [](std::uint32_t depotId) {
+		return depotId == 2138331 || depotId == 2138338 || depotId == 2138340;
+	};
+	std::string normalizedKeyed;
+	check(DlcMetadata::normalize(
+		dlcWithDepots, 2138330, 1091500, normalizedKeyed, hasKey),
+		"keyed hasdepotsindlc DLC normalizes");
+	check(normalizedKeyed.find("\"depots\"") != std::string::npos &&
+		normalizedKeyed.find("\"2138331\"") != std::string::npos &&
+		normalizedKeyed.find("\"2138338\"") != std::string::npos &&
+		normalizedKeyed.find("\"branches\"") != std::string::npos &&
+		normalizedKeyed.find("\"baselanguages\"") != std::string::npos,
+		"keyed non-empty depots and depot metadata keys are preserved");
+	check(normalizedKeyed.find("\"2138339\"") == std::string::npos &&
+		normalizedKeyed.find("\"2138340\"") == std::string::npos,
+		"keyless and size-0 empty depots are dropped");
+	std::string normalizedAgain;
+	check(DlcMetadata::normalize(
+		normalizedKeyed, 2138330, 1091500, normalizedAgain, hasKey) &&
+		normalizedAgain == normalizedKeyed,
+		"keyed DLC normalization is idempotent");
+
+	std::string normalizedUnkeyed;
+	const auto noKeys = [](std::uint32_t) { return false; };
+	check(DlcMetadata::normalize(
+		dlcWithDepots, 2138330, 1091500, normalizedUnkeyed, noKeys),
+		"unkeyed DLC still normalizes");
+	check(normalizedUnkeyed.find("\"depots\"") == std::string::npos &&
+		normalizedUnkeyed.find("\"branches\"") == std::string::npos,
+		"unkeyed DLC omits depots block and remains metadata-only");
+
+	// #26: partial CM DLC fetch persists validated subset without aborting.
+	check(DlcMetadata::cmBatchCanPersist(200, 195, 5),
+		"partial CM fetch with validated subset persists without aborting");
+	check(DlcMetadata::cmBatchCanPersist(3, 0, 0),
+		"complete CM fetch where all candidates were rejected still completes");
+	check(!DlcMetadata::cmBatchCanPersist(5, 0, 5),
+		"CM fetch with zero valid candidates and missing entries stays pending");
+	check(DlcMetadata::cmBatchCanPersist(0, 0, 0),
+		"empty candidate set completes cleanly");
+	check(provisionText.find("DlcMetadata::cmBatchCanPersist(") !=
+			std::string::npos,
+		"enrichAndPublishDlcMetadata uses cmBatchCanPersist for partial CM fetches");
 
 	return failures == 0 ? 0 : 1;
 }

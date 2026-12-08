@@ -20,6 +20,7 @@
 namespace DepotKey
 {
 std::vector<std::uint32_t> managedDepotsForApp(std::uint32_t appId);
+std::vector<std::uint32_t> getDeclaredDlcIds(std::uint32_t baseAppId);
 }
 
 namespace HotReloadInputs
@@ -102,6 +103,17 @@ AppInput buildOneInput(
 						input.plannerAppIds.push_back(app.appid);
 				}
 			}
+
+			std::unordered_set<std::uint32_t> plannerSeen(
+				input.plannerAppIds.begin(), input.plannerAppIds.end());
+			for (const std::uint32_t dlcId : DepotKey::getDeclaredDlcIds(baseAppId))
+			{
+				if (dlcId != 0 && dlcId != baseAppId &&
+				    plannerSeen.insert(dlcId).second)
+				{
+					input.plannerAppIds.push_back(dlcId);
+				}
+			}
 		}
 
 		input.depotIds = DepotKey::managedDepotsForApp(baseAppId);
@@ -130,10 +142,22 @@ AppInput buildOneInput(
 // once per hot-add). An app's AppInput is a pure function of its two cache-file
 // mtimes and its ready/pending/deferred state, so cache it and only recompute
 // when one of those changes (or the caller forces it).
+std::uint64_t hashDeclaredDlcIds(const std::vector<std::uint32_t>& ids) noexcept
+{
+	std::uint64_t hash = 14695981039346656037ull;
+	for (const std::uint32_t id : ids)
+	{
+		hash ^= static_cast<std::uint64_t>(id);
+		hash *= 1099511628211ull;
+	}
+	return hash;
+}
+
 struct MemoKey
 {
 	std::int64_t pairMtime = -1;
 	std::int64_t dlcMetaMtime = -1;
+	std::uint64_t declaredDlcHash = 0;
 	bool ready = false;
 	bool pending = false;
 	bool deferred = false;
@@ -141,6 +165,7 @@ struct MemoKey
 	bool operator==(const MemoKey& o) const
 	{
 		return pairMtime == o.pairMtime && dlcMetaMtime == o.dlcMetaMtime &&
+			declaredDlcHash == o.declaredDlcHash &&
 			ready == o.ready && pending == o.pending && deferred == o.deferred;
 	}
 };
@@ -186,6 +211,7 @@ BuildResult buildFromCaches(
 		const MemoKey key{
 			AppInfoProvision::cachePairMtimeSecs(baseAppId),
 			AppInfoProvision::dlcMetadataCacheMtimeSecs(baseAppId),
+			hashDeclaredDlcIds(DepotKey::getDeclaredDlcIds(baseAppId)),
 			readyBaseIds.count(baseAppId) != 0,
 			metadataPendingBaseIds.count(baseAppId) != 0,
 			metadataDeferredBaseIds.count(baseAppId) != 0,

@@ -374,7 +374,17 @@ bool publishPreparedBase(
 		if (state.managedAppIds.count(baseAppId) == 0)
 			return reject("the app is no longer managed");
 		// Already published; not a failure and not worth a line per refresh.
-		if (state.readyBaseIds.count(baseAppId) != 0) return false;
+		// Still drop the base from startup cache repair now that its cache is
+		// live so the rotation does not keep retrying it.
+		if (state.readyBaseIds.count(baseAppId) != 0)
+		{
+			state.cacheRepairBaseIds.erase(
+				std::remove(state.cacheRepairBaseIds.begin(),
+					state.cacheRepairBaseIds.end(), baseAppId),
+				state.cacheRepairBaseIds.end());
+			if (state.cacheRepairBaseIds.empty()) state.cacheRepairAfter = {};
+			return false;
+		}
 
 		// Lock order matches the other completion path. It rejects stale work if
 		// the app was removed/re-added while its cache was being prepared.
@@ -560,6 +570,8 @@ takeMissingCacheRepairRequests() noexcept
 					return AppInfoProvision::observeTerminal(appId, 0).applies;
 				}),
 			state.cacheRepairBaseIds.end());
+		std::vector<AppInfoProvision::RefreshRequest> requests;
+		requests.reserve(state.cacheRepairBaseIds.size());
 		for (std::size_t attempt = 0;
 			attempt < state.cacheRepairBaseIds.size(); ++attempt)
 		{
@@ -568,16 +580,20 @@ takeMissingCacheRepairRequests() noexcept
 					state.cacheRepairBaseIds);
 			const auto found = state.managedGenerations.find(appId);
 			if (found == state.managedGenerations.end()) continue;
-			state.cacheRepairAfter = now + std::chrono::seconds(30);
 			// Not forced: a pair that has become valid is published from
 			// disk; only a missing or invalid one is fetched again.
-			return {{
+			requests.push_back({
 				appId, 0, found->second,
 				AppInfoProvision::reasonMask(
 					AppInfoProvision::RefreshReason::CacheRepair),
 				false, true,
-			}};
+			});
 		}
+		if (!requests.empty())
+		{
+			state.cacheRepairAfter = now + std::chrono::seconds(30);
+		}
+		return requests;
 	}
 	catch (...)
 	{

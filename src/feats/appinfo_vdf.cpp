@@ -5,6 +5,7 @@
 #include "appinfo_vdf.hpp"
 #include "appinfo_provision.hpp"
 
+#include "../ascii.hpp"
 #include "../config.hpp"
 #include "../globals.hpp"
 #include "../log.hpp"
@@ -989,6 +990,129 @@ void recordEntries(std::unordered_map<uint32_t, HeldEntry>& into,
 	for (auto& [appId, entry] : entries) into[appId] = std::move(entry);
 	publishSplicedAppsLocked();
 }
+
+bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept
+{
+	if (a.size() != b.size()) return false;
+	for (size_t i = 0; i < a.size(); ++i)
+	{
+		if (Ascii::toLower(static_cast<unsigned char>(a[i])) !=
+		    Ascii::toLower(static_cast<unsigned char>(b[i])))
+			return false;
+	}
+	return true;
+}
+
+bool wireHasDepots(const std::string& wire) noexcept
+{
+	try
+	{
+		const YAML::Node body = KvText::parseAppinfo(wire);
+		if (!body || !body.IsMap()) return false;
+		const YAML::Node depots = body["depots"];
+		return depots && depots.IsMap() && depots.size() > 0;
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+
+bool skipBinaryKvValue(const std::vector<uint8_t>& data, size_t& pos,
+                       uint8_t type, unsigned int depth) noexcept
+{
+	if (depth > 128) return false;
+	switch (type)
+	{
+	case KV::ChildObject:
+		while (pos < data.size())
+		{
+			const uint8_t childType = data[pos++];
+			if (childType == KV::End || childType == KV::AlternateEnd)
+				return true;
+			if (data.size() - pos < sizeof(uint32_t)) return false;
+			pos += sizeof(uint32_t);
+			if (!skipBinaryKvValue(data, pos, childType, depth + 1))
+				return false;
+		}
+		return false;
+	case KV::String:
+	{
+		const auto* begin = data.data() + pos;
+		const auto* nul = static_cast<const uint8_t*>(
+			std::memchr(begin, 0, data.size() - pos));
+		if (!nul) return false;
+		pos += static_cast<size_t>(nul - begin) + 1;
+		return true;
+	}
+	case KV::Int32:
+	case KV::Float32:
+	case KV::Pointer:
+	case KV::Color:
+		if (data.size() - pos < 4) return false;
+		pos += 4;
+		return true;
+	case KV::UInt64:
+	case KV::Int64:
+		if (data.size() - pos < 8) return false;
+		pos += 8;
+		return true;
+	case KV::WideString:
+		while (data.size() - pos >= 2)
+		{
+			const uint16_t ch = readLE<uint16_t>(data.data() + pos);
+			pos += 2;
+			if (ch == 0) return true;
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+// True iff an existing v41 binary KV blob already carries a non-empty `depots`
+// block under `appinfo`.  Fails closed (returns true) on any malformed or
+// unrecognized binary KV so we never overwrite a Steam-supplied entry we
+// cannot confidently classify as metadata-only.
+bool binaryVdfHasDepots(const std::vector<uint8_t>& data,
+                        const AppInfoFile& file) noexcept
+{
+	if (data.empty()) return true;
+	size_t pos = 0;
+	while (pos < data.size())
+	{
+		const uint8_t rootType = data[pos++];
+		if (rootType == KV::End || rootType == KV::AlternateEnd) return false;
+		if (data.size() - pos < sizeof(uint32_t)) return true;
+		const uint32_t rootKeyIdx = readLE<uint32_t>(data.data() + pos);
+		pos += sizeof(uint32_t);
+		if (rootKeyIdx >= file.strings.size()) return true;
+		if (rootType == KV::ChildObject &&
+		    equalsIgnoreCaseAscii(file.strings[rootKeyIdx], "appinfo"))
+		{
+			while (pos < data.size())
+			{
+				const uint8_t type = data[pos++];
+				if (type == KV::End || type == KV::AlternateEnd) return false;
+				if (data.size() - pos < sizeof(uint32_t)) return true;
+				const uint32_t keyIdx = readLE<uint32_t>(data.data() + pos);
+				pos += sizeof(uint32_t);
+				if (keyIdx >= file.strings.size()) return true;
+				if (type == KV::ChildObject &&
+				    equalsIgnoreCaseAscii(file.strings[keyIdx], "depots"))
+				{
+					if (pos < data.size() && data[pos] != KV::End &&
+					    data[pos] != KV::AlternateEnd)
+						return true;
+				}
+				if (!skipBinaryKvValue(data, pos, type, 2)) return true;
+			}
+			return true;
+		}
+		if (!skipBinaryKvValue(data, pos, rootType, 1)) return true;
+	}
+	return true;
+}
 } // namespace
 
 std::optional<HeldEntry> heldEntry(uint32_t appId) noexcept
@@ -1314,6 +1438,7 @@ int injectValidatedMetadataAppsGuarded(
 	// here discarded the whole splice for every managed base, and did it without
 	// a log line. Account for the entries that are now present instead, and let
 	// the caller compare that against what it asked for.
+	std::vector<std::pair<uint32_t, HeldEntry>> splicedDepotEntries;
 	bool changed = false;
 	int accounted = 0;
 	for (const MetadataApp& app : metadataApps)
@@ -1323,17 +1448,33 @@ int injectValidatedMetadataAppsGuarded(
 			g_pLog->warn("AppInfoVdf: DLC metadata record has no appid; skipped\n");
 			continue;
 		}
-		const bool alreadyPresent = std::any_of(
+		const bool incomingHasDepots = wireHasDepots(app.wireBuffer);
+		const auto existingIt = std::find_if(
 			file.apps.begin(), file.apps.end(),
 			[&app](const AppEntry& entry) { return entry.appid == app.appid; });
-		if (alreadyPresent)
+		if (existingIt != file.apps.end())
 		{
-			// Never downgrade an entry supplied by Steam (or a previous complete
-			// source) to metadata-only data: it may contain owned DLC depots,
-			// launch configuration, or tokens that this safe record strips.
-			// Deliberately skipped, so it still counts as accounted for.
-			++accounted;
-			continue;
+			if (incomingHasDepots &&
+			    existingIt->change_number == app.changeNumber &&
+			    app.sha.size() == 20 &&
+			    std::memcmp(existingIt->sha, app.sha.data(), 20) == 0)
+			{
+				// Already our exact depot-bearing DLC entry (e.g. second boot):
+				// record it so outgoing PICS filtering still protects it.
+				splicedDepotEntries.push_back(
+					{app.appid, {app.changeNumber, app.sha, app.wireBuffer.size()}});
+				++accounted;
+				continue;
+			}
+			// Keep insert-only protection against downgrading Steam-supplied
+			// entries, EXCEPT when the incoming DLC carries keyed depots and
+			// the existing entry has no depots (metadata-only).
+			if (!incomingHasDepots ||
+			    binaryVdfHasDepots(existingIt->binary_vdf, file))
+			{
+				++accounted;
+				continue;
+			}
 		}
 		bool entryChanged = false;
 		if (!mergeAppImpl(file, app.appid, app.changeNumber, app.sha,
@@ -1345,6 +1486,11 @@ int injectValidatedMetadataAppsGuarded(
 		}
 		++accounted;
 		changed = changed || entryChanged;
+		if (incomingHasDepots)
+		{
+			splicedDepotEntries.push_back(
+				{app.appid, {app.changeNumber, app.sha, app.wireBuffer.size()}});
+		}
 	}
 	if (changed && !publishCheckedIfUnchanged(
 		path, inputIdentity, file, error))
@@ -1352,6 +1498,11 @@ int injectValidatedMetadataAppsGuarded(
 		g_pLog->warn("AppInfoVdf: DLC metadata transaction aborted: %s\n",
 		             error.c_str());
 		return 0;
+	}
+	if (!splicedDepotEntries.empty())
+	{
+		recordEntries(guard == nullptr ? g_heldEntries : g_stagedEntries,
+		              std::move(splicedDepotEntries));
 	}
 	return accounted;
 }

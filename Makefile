@@ -67,6 +67,7 @@ endif
 .PHONY: test-manifestdonor test-manifestdonor-runtime test-manifestfetch
 .PHONY: test-reconcilepin-scan test-hostexec
 .PHONY: test-depotkey-recv-policy
+.PHONY: test-audit-preinit
 .PHONY: test-curl-sink test-pin-lookup test-provision-mirror test-pics-answer test-private-apps test-config-settings test-config-tolerance test-config-watch test-config-create test-plugin-config test-curl-child test-legacy-cdkey test-utils-number test-launch-options
 
 test-manifestdonor:
@@ -528,6 +529,14 @@ test-audit-entry: $(objs) $(libs)
 		$(objs) $(libs) -Wl,--wrap=LM_GetProcess -Wl,--wrap=LM_FindModule \
 		-Wl,--wrap=getenv -lpthread -ldl -o /tmp/test_audit_entry
 	/tmp/test_audit_entry
+
+test-audit-preinit: $(objs) $(libs)
+	$(CXX) -std=c++20 -D_GLIBCXX_USE_CXX11_ABI=0 \
+		-I include -isysteminclude tools/test_audit_preinit.cpp \
+		$(objs) $(libs) -Wl,--wrap=LM_GetProcess -Wl,--wrap=dlopen \
+		-Wl,--wrap=pthread_create -Wl,--wrap=system \
+		-lpthread -ldl -o /tmp/test_audit_preinit
+	/tmp/test_audit_preinit
 
 test-depotkey-scope:
 	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -I include \
