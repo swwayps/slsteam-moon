@@ -191,10 +191,11 @@ static void setup()
 	// client inside the container has PRESSURE_VESSEL_RUNTIME; the launcher
 	// `steam` does not, so it still keeps LD_AUDIT for the container.
 	const char* container = std::getenv("container");
+	const char* pvRuntime = std::getenv("PRESSURE_VESSEL_RUNTIME");
 	const bool inPressureVessel = container != nullptr
 	    && (strcmp(container, "pressure-vessel") == 0
 	        || (strcmp(container, "flatpak") == 0
-	            && std::getenv("PRESSURE_VESSEL_RUNTIME") != nullptr));
+	            && pvRuntime != nullptr && pvRuntime[0] != '\0'));
 	if (strcmp(proc.name, "steam") != 0 || !inPressureVessel)
 	{
 		g_auditInactive.store(true, std::memory_order_release);
