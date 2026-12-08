@@ -1001,7 +1001,7 @@ release:
 .PHONY: test-manageddepotfilter test-manifestpins test-manifestsynth test-notify
 .PHONY: test-playerstats test-provision-network test-reconcilepin-guard
 .PHONY: test-reconcilepin-pattern test-runtime-attestation test-runtimedir test-sha1
-.PHONY: test-strsplit test-usabledepot test-usermsg
+.PHONY: test-strsplit test-themepreload test-usabledepot test-usermsg
 test-appdata-layout:
 	$(CXX) -std=c++20 -I include -I src tools/test_appdata_layout.cpp -pthread \
 		-o /tmp/test_appdata_layout
@@ -1018,6 +1018,9 @@ test-cainfo:
 test-cefport:
 	$(CXX) -std=c++20 -I include tools/test_cefport.cpp -o /tmp/test_cefport
 	/tmp/test_cefport
+test-themepreload:
+	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -Werror -I include tools/test_themepreload.cpp -o /tmp/test_themepreload
+	/tmp/test_themepreload
 test-clientapps:
 	$(CXX) -std=c++20 -D_GLIBCXX_USE_CXX11_ABI=0 -I include -I src \
 		tools/test_clientapps.cpp src/sdk/IClientApps.cpp -pthread -o /tmp/test_clientapps

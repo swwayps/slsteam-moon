@@ -34,6 +34,7 @@
 #include "feats/manifestcode.hpp"
 #include "feats/steamstub.hpp"
 #include "feats/stats_policy.hpp"
+#include "feats/themepreload.hpp"
 #include "vftableinfo.hpp"
 
 #include "libmem/libmem.h"
@@ -153,6 +154,10 @@ static unsigned long long g_clientStartTicks = 0;
 // The contract text and path, formatted in setup() so the exec hook can
 // publish it from the fork child with plain system calls.
 static CefPort::PreparedContract g_cefContract;
+
+// Staged SteamUI theme preload paths, validated once in setup() so the exec
+// hook can publish them before steamwebhelper starts with plain system calls.
+static ThemePreload::PreparedPublish g_themePreload;
 
 // Audit callbacks and post-fork exec wrappers must not consult C++ logging
 // state.  setup() opens this descriptor before any webhelper fork; callbacks
@@ -343,6 +348,26 @@ static void setup()
 		else
 		{
 			g_pLog->warn("CEF: could not pick a debug port; Steam will keep 8080\n");
+		}
+	}
+
+	// Prepare native SteamUI theme preloading once while still in setup()
+	// (single-threaded preinit). Publishing itself runs later at the
+	// steamwebhelper exec boundary, after Steam's verifier and before first
+	// paint, using only plain system calls.
+	{
+		std::string themeError;
+		if (ThemePreload::preparePublish(g_themePreload,
+		                                 std::getenv("LUMEN_THEME_PRELOAD_ACTIVE"),
+		                                 std::getenv("LUMEN_THEME_STAGING_DIR"),
+		                                 std::getenv("LUMEN_STEAMUI_DIR"),
+		                                 themeError))
+		{
+			g_pLog->info("Theme: native preload armed for %s\n", g_themePreload.uiIndexPath);
+		}
+		else if (!themeError.empty())
+		{
+			g_pLog->warn("Theme: native preload disabled: %s\n", themeError.c_str());
 		}
 	}
 
@@ -944,14 +969,38 @@ namespace
 	CefPort::ArgvArena g_cefArena;
 	std::atomic_flag g_cefArenaBusy;  // clear (C++20)
 
+	// Static scratch for fork-safe SteamUI theme publishing right before
+	// steamwebhelper exec (independent of CEF port rewriting / Decky mode).
+	ThemePreload::PublishScratch g_themeScratch;
+	std::atomic_flag g_themePublishBusy;  // clear (C++20)
+
+	void maybePublishThemePreload(const char* path, char* const argv[]) noexcept
+	{
+		if (!g_themePreload.active || !ThemePreload::isWebhelperExec(path, argv))
+			return;
+		if (g_themePublishBusy.test_and_set(std::memory_order_acquire))
+			return;
+		const bool published = ThemePreload::publishPrepared(g_themePreload, g_themeScratch);
+		g_themePublishBusy.clear(std::memory_order_release);
+		writeRawLog(published
+			? "[Info] Theme: published bootstrap before steamwebhelper exec\n"
+			: "[Warn] Theme: pre-webhelper publish failed\n");
+	}
+
 	// The argv with the CEF debug port rewritten to the session port, or
 	// nullptr to keep the original. This runs in the fork child right before
 	// exec (or in the spawning thread for posix_spawn), where a lock another
 	// thread held at fork time stays held forever: only static storage,
 	// prepared data and plain system calls are used here, no allocation, no
 	// environment lookup and no logger.
-	char** cefRewriteArgv(char* const argv[]) noexcept
+	char** cefRewriteArgv(const char* path, char* const argv[]) noexcept
 	{
+		// This exec is the exact boundary between Steam's updater/verifier and
+		// steamwebhelper. Publish the staged theme now: never early enough to
+		// trigger client repair, never late enough for a default frame to paint.
+		// Independent of g_cefKeepDefaultPort (Decky coexistence) and port choice.
+		maybePublishThemePreload(path, argv);
+
 		// Decky coexistence keeps Steam on its hard-coded 8080, and without a
 		// port from this copy's setup() there is nothing to rewrite to.
 		if (!argv || g_cefKeepDefaultPort || g_cefSessionPort == 0)
@@ -992,28 +1041,28 @@ namespace
 
 	int cefExecv(const char* path, char* const argv[])
 	{
-		char** rw = cefRewriteArgv(argv);
+		char** rw = cefRewriteArgv(path, argv);
 		const int result = g_realExecv(path, rw ? rw : argv);
 		cefRewriteDone(rw);
 		return result;
 	}
 	int cefExecvp(const char* file, char* const argv[])
 	{
-		char** rw = cefRewriteArgv(argv);
+		char** rw = cefRewriteArgv(file, argv);
 		const int result = g_realExecvp(file, rw ? rw : argv);
 		cefRewriteDone(rw);
 		return result;
 	}
 	int cefExecve(const char* path, char* const argv[], char* const envp[])
 	{
-		char** rw = cefRewriteArgv(argv);
+		char** rw = cefRewriteArgv(path, argv);
 		const int result = g_realExecve(path, rw ? rw : argv, envp);
 		cefRewriteDone(rw);
 		return result;
 	}
 	int cefExecvpe(const char* file, char* const argv[], char* const envp[])
 	{
-		char** rw = cefRewriteArgv(argv);
+		char** rw = cefRewriteArgv(file, argv);
 		const int result = g_realExecvpe(file, rw ? rw : argv, envp);
 		cefRewriteDone(rw);
 		return result;
@@ -1021,7 +1070,7 @@ namespace
 	int cefSpawn(pid_t* pid, const char* path, const posix_spawn_file_actions_t* fa,
 	             const posix_spawnattr_t* attr, char* const argv[], char* const envp[])
 	{
-		char** rw = cefRewriteArgv(argv);
+		char** rw = cefRewriteArgv(path, argv);
 		const int result = g_realSpawn(pid, path, fa, attr, rw ? rw : argv, envp);
 		cefRewriteDone(rw);
 		return result;
@@ -1029,7 +1078,7 @@ namespace
 	int cefSpawnp(pid_t* pid, const char* file, const posix_spawn_file_actions_t* fa,
 	              const posix_spawnattr_t* attr, char* const argv[], char* const envp[])
 	{
-		char** rw = cefRewriteArgv(argv);
+		char** rw = cefRewriteArgv(file, argv);
 		const int result = g_realSpawnp(pid, file, fa, attr, rw ? rw : argv, envp);
 		cefRewriteDone(rw);
 		return result;
