@@ -1127,35 +1127,45 @@ static std::vector<uint8_t> getClientLocalOwnershipTicket(void* pClientUser)
 	// Query Steam's own per-user ticket store first. This keeps the common path
 	// self-contained on fresh installs; the on-disk cache below is only needed
 	// if the client store is temporarily unavailable (for example, offline).
-	std::array<uint8_t, 1024> buffer {};
-	uint32_t appIdOffset = 0;
-	uint32_t steamIdOffset = 0;
-	uint32_t signatureOffset = 0;
-	uint32_t signatureSize = 0;
-	const uint32_t size = Hooks::IClientUser_GetAppOwnershipTicketExtendedData.originalFn.fn(
-		pClientUser,
-		AppTicket::kLocalSourceAppId,
-		buffer.data(),
-		static_cast<uint32_t>(buffer.size()),
-		&appIdOffset,
-		&steamIdOffset,
-		&signatureOffset,
-		&signatureSize);
-
-	if (size == 0 || size > buffer.size())
+	// Ask for every known local source appid: Windows stores the client ticket
+	// under 7, the native Linux client under 0. The first ticket that passes the
+	// shape check wins.
+	for (const uint32_t sourceAppId : { AppTicket::kLocalSourceAppId,
+	                                    AppTicket::kLocalSourceAppIdLinux })
 	{
-		return {};
+		std::array<uint8_t, 1024> buffer {};
+		uint32_t appIdOffset = 0;
+		uint32_t steamIdOffset = 0;
+		uint32_t signatureOffset = 0;
+		uint32_t signatureSize = 0;
+		const uint32_t size = Hooks::IClientUser_GetAppOwnershipTicketExtendedData.originalFn.fn(
+			pClientUser,
+			sourceAppId,
+			buffer.data(),
+			static_cast<uint32_t>(buffer.size()),
+			&appIdOffset,
+			&steamIdOffset,
+			&signatureOffset,
+			&signatureSize);
+
+		if (size == 0 || size > buffer.size())
+		{
+			continue;
+		}
+
+		const auto bytes = std::span<const uint8_t>(buffer.data(), size);
+		if (!AppTicket::isLocalSourceTicket(bytes))
+		{
+			g_pLog->debugOnce(
+				"AppTicket: client returned an unusable local source for appid=%u size=%u\n",
+				sourceAppId, size);
+			continue;
+		}
+
+		return std::vector<uint8_t>(bytes.begin(), bytes.end());
 	}
 
-	const auto bytes = std::span<const uint8_t>(buffer.data(), size);
-	if (!AppTicket::isLocalSourceTicket(bytes))
-	{
-		g_pLog->debugOnce(
-			"AppTicket: client returned an unusable local source size=%u\n", size);
-		return {};
-	}
-
-	return std::vector<uint8_t>(bytes.begin(), bytes.end());
+	return {};
 }
 
 static uint32_t hkClientUser_GetAppOwnershipTicketExtendedData(
@@ -1183,8 +1193,16 @@ static uint32_t hkClientUser_GetAppOwnershipTicketExtendedData(
 		const bool localSourceFromClient = !localSource.empty();
 		if (localSource.empty())
 		{
-			const auto cachedSource = Ticket::getCachedTicket(AppTicket::kLocalSourceAppId);
-			localSource.assign(cachedSource.ticket.begin(), cachedSource.ticket.end());
+			for (const uint32_t sourceAppId : { AppTicket::kLocalSourceAppId,
+			                                    AppTicket::kLocalSourceAppIdLinux })
+			{
+				const auto cachedSource = Ticket::getCachedTicket(sourceAppId);
+				if (!cachedSource.ticket.empty())
+				{
+					localSource.assign(cachedSource.ticket.begin(), cachedSource.ticket.end());
+					break;
+				}
+			}
 		}
 		const auto bytes = [](const std::string& value)
 		{
