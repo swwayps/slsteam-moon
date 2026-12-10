@@ -1128,10 +1128,10 @@ static std::vector<uint8_t> getClientLocalOwnershipTicket(void* pClientUser)
 	// self-contained on fresh installs; the on-disk cache below is only needed
 	// if the client store is temporarily unavailable (for example, offline).
 	// Ask for every known local source appid: Windows stores the client ticket
-	// under 7, the native Linux client under 0. The first ticket that passes the
-	// shape check wins.
-	for (const uint32_t sourceAppId : { AppTicket::kLocalSourceAppId,
-	                                    AppTicket::kLocalSourceAppIdLinux })
+	// under 7, the native Linux client under 0, and 228980 (Steamworks Common
+	// Redistributables) exists on virtually every account. The first ticket that
+	// passes the shape check wins.
+	for (const uint32_t sourceAppId : AppTicket::kLocalSourceAppIds)
 	{
 		std::array<uint8_t, 1024> buffer {};
 		uint32_t appIdOffset = 0;
@@ -1193,8 +1193,7 @@ static uint32_t hkClientUser_GetAppOwnershipTicketExtendedData(
 		const bool localSourceFromClient = !localSource.empty();
 		if (localSource.empty())
 		{
-			for (const uint32_t sourceAppId : { AppTicket::kLocalSourceAppId,
-			                                    AppTicket::kLocalSourceAppIdLinux })
+			for (const uint32_t sourceAppId : AppTicket::kLocalSourceAppIds)
 			{
 				const auto cachedSource = Ticket::getCachedTicket(sourceAppId);
 				if (!cachedSource.ticket.empty())

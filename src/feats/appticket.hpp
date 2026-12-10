@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <array>
 #include <span>
 #include <vector>
 
@@ -16,10 +17,19 @@ namespace AppTicket
 	// Accept either so the local-derivation branch works on both platforms.
 	inline constexpr uint32_t kLocalSourceAppId = 7;
 	inline constexpr uint32_t kLocalSourceAppIdLinux = 0;
+	// Steamworks Common Redistributables: present on virtually every account and
+	// therefore a usable signed ticket when the client exposes neither 7 nor 0.
+	inline constexpr uint32_t kLocalSourceAppIdCommon = 228980;
+	inline constexpr std::array<uint32_t, 3> kLocalSourceAppIds {
+		kLocalSourceAppId, kLocalSourceAppIdLinux, kLocalSourceAppIdCommon };
 
 	inline bool isLocalSourceAppId(uint32_t appId) noexcept
 	{
-		return appId == kLocalSourceAppId || appId == kLocalSourceAppIdLinux;
+		for (const auto candidate : kLocalSourceAppIds)
+		{
+			if (appId == candidate) return true;
+		}
+		return false;
 	}
 
 	enum class Source
