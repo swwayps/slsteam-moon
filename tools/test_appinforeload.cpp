@@ -27,19 +27,19 @@ void check(bool condition, const char* message)
 
 struct FakeCache
 {
-	bool readSucceeds = true;
+	std::uint32_t readReturnCount = 1;
 	std::uint32_t appResolvedByRead = 0;
 	std::unordered_map<std::uint32_t, std::array<std::uint8_t, 64>> apps;
 };
 
-bool readFromDisk(void* context)
+std::uint32_t readFromDisk(void* context)
 {
 	auto& cache = *static_cast<FakeCache*>(context);
-	if (!cache.readSucceeds)
-		return false;
+	if (cache.readReturnCount == 0)
+		return 0;
 	if (cache.appResolvedByRead != 0)
 		cache.apps[cache.appResolvedByRead][0x1c] = 0xA5;
-	return true;
+	return cache.readReturnCount;
 }
 
 void* lookup(void* context, std::uint32_t appId, bool create)
@@ -118,7 +118,7 @@ int main()
 		store.publish({420530});
 		FakeCache cache;
 		cache.apps[420530] = {};
-		cache.readSucceeds = false;
+		cache.readReturnCount = 0;
 		const AppInfoReload::Runtime runtime{
 			&cache, &readFromDisk, &lookup};
 
@@ -129,6 +129,49 @@ int main()
 		check(result.resolved == 0 && result.present == 0 &&
 		      !store.takeResolvedDirty(),
 		      "a failed read cannot claim app metadata was published");
+	}
+
+	{
+		// Sharded v42 ThreadedReadShards returns uint32_t count of newly
+		// inserted apps: 256 (0x100) has low byte 0 and must not be truncated
+		// to false.
+		HotReloadState::Store store;
+		store.publish({535930});
+		FakeCache cache;
+		cache.apps[535930] = {};
+		cache.readReturnCount = 256;
+		cache.appResolvedByRead = 535930;
+		const AppInfoReload::Runtime runtime{
+			&cache, &readFromDisk, &lookup};
+
+		const auto result = AppInfoReload::reload(
+			runtime, std::vector<std::uint32_t>{535930}, store, layout);
+		check(result.status == AppInfoReload::Status::Loaded &&
+		      result.present == 1 && result.resolved == 1,
+		      "a 256-app disk read count (0x100) is not truncated to failure");
+	}
+
+	{
+		// Sharded v42 ThreadedReadShards returns 0 when every requested app
+		// already exists in m_mapAppData with a live SHA; reload must still
+		// clear skipOffset and resolve the app.
+		HotReloadState::Store store;
+		store.publish({535930});
+		FakeCache cache;
+		cache.apps[535930] = {};
+		cache.apps[535930][layout.skipOffset] = 1;
+		cache.apps[535930][layout.shaOffset] = 0x4D;
+		cache.readReturnCount = 0;
+		const AppInfoReload::Runtime runtime{
+			&cache, &readFromDisk, &lookup};
+
+		const auto result = AppInfoReload::reload(
+			runtime, std::vector<std::uint32_t>{535930}, store, layout);
+		check(result.status == AppInfoReload::Status::Loaded &&
+		      result.present == 1 && result.resolved == 1,
+		      "v42 zero-insert reload still resolves an app already carrying a live SHA");
+		check(cache.apps[535930][layout.skipOffset] == 0,
+		      "v42 zero-insert reload clears skip byte on already-live app");
 	}
 
 	{

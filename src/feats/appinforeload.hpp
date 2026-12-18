@@ -12,7 +12,12 @@
 
 namespace AppInfoReload
 {
-using ReadFromDiskFn = bool (*)(void* cache);
+// Steam's CAppInfoCache::ThreadedReadFromDisk returns the count of apps loaded
+// into memory (uint32_t, not bool). In sharded v42 (ThreadedReadShards), apps
+// already present in m_mapAppData are not re-inserted, so a valid reload of
+// already-tracked apps can return 0 (and a 256-app load returns 0x100 whose
+// low byte is 0).
+using ReadFromDiskFn = std::uint32_t (*)(void* cache);
 using LookupFn = void* (*)(void* cache, std::uint32_t appId, bool create);
 
 struct Runtime
@@ -70,8 +75,7 @@ inline Result reload(
 
 	try
 	{
-		if (!runtime.readFromDisk(runtime.cache))
-			return {Status::ReadFailed, 0};
+		const std::uint32_t loadedCount = runtime.readFromDisk(runtime.cache);
 
 		Result result{Status::Loaded, 0, 0};
 		for (const std::uint32_t appId : appIds)
@@ -86,6 +90,8 @@ inline Result reload(
 				static_cast<std::uint8_t*>(data)[layout.skipOffset] = 0;
 			if (store.noteResolved(appId)) ++result.resolved;
 		}
+		if (loadedCount == 0 && result.present == 0)
+			return {Status::ReadFailed, 0, 0};
 		return result;
 	}
 	catch (...)

@@ -419,6 +419,27 @@ inline bool writeIfUnchanged(const std::string& path,
 	                        error);
 }
 
+inline bool writeIfAbsent(const std::string& path,
+                          const char* data, std::size_t size,
+                          std::string& error)
+{
+	error.clear();
+	std::string tempPath;
+	if (!detail::prepareTemp(path, data, size, tempPath, error))
+		return false;
+
+	if (!detail::renameNoReplace(tempPath, path))
+	{
+		error = (errno == EEXIST)
+			? "file appeared before publish"
+			: "no-replace rename failed: " + std::string(std::strerror(errno));
+		::unlink(tempPath.c_str());
+		return false;
+	}
+	detail::syncParent(path);
+	return true;
+}
+
 inline bool write(const std::string& path, const std::string& contents,
                  std::string& error)
 {

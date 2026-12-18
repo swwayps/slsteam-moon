@@ -22,14 +22,17 @@
 #include "yaml-cpp/yaml.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -50,7 +53,75 @@ namespace
 // ---------------------------------------------------------------------------
 
 constexpr uint32_t MAGIC_V41 = 0x07564429;
+constexpr uint32_t MAGIC_V42 = 0x0756442A;
 constexpr uint32_t UNIVERSE_PUBLIC = 1;
+constexpr uint32_t SHARD_COUNT_V42 = 256;
+constexpr size_t V42_HEADER_BYTES = 44;
+constexpr size_t V42_META_FIXED_BYTES = 37;
+constexpr size_t V42_SUMMARY_MIN_BYTES = 27;
+
+bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept
+{
+	if (a.size() != b.size()) return false;
+	for (size_t i = 0; i < a.size(); ++i)
+	{
+		if (Ascii::toLower(static_cast<unsigned char>(a[i])) !=
+		    Ascii::toLower(static_cast<unsigned char>(b[i])))
+			return false;
+	}
+	return true;
+}
+
+uint32_t crc32IEEE(const uint8_t* data, size_t len) noexcept
+{
+	static const std::array<uint32_t, 256> table = [] {
+		std::array<uint32_t, 256> t{};
+		for (uint32_t i = 0; i < 256; ++i)
+		{
+			uint32_t c = i;
+			for (int bit = 0; bit < 8; ++bit)
+				c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+			t[i] = c;
+		}
+		return t;
+	}();
+
+	uint32_t crc = 0xFFFFFFFFu;
+	for (size_t i = 0; i < len; ++i)
+		crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+	return crc ^ 0xFFFFFFFFu;
+}
+
+uint32_t shardIndexForApp(uint32_t appid) noexcept
+{
+	uint32_t h = appid;
+	h ^= h >> 16;
+	h *= 0x85EBCA6Bu;
+	h ^= h >> 13;
+	h *= 0xC2B2AE35u;
+	h ^= h >> 16;
+	return h & 0xFFu;
+}
+
+std::string stripTrailingSlashes(const std::string& path)
+{
+	size_t end = path.size();
+	while (end > 1 && path[end - 1] == '/') --end;
+	return path.substr(0, end);
+}
+
+bool isShardedDir(const std::string& path)
+{
+	std::error_code ec;
+	return std::filesystem::is_directory(path, ec) && !ec;
+}
+
+std::string shardFilePath(const std::string& dir, uint32_t shard)
+{
+	char suffix[32];
+	std::snprintf(suffix, sizeof(suffix), "/appinfo_%02x.vdf", shard & 0xFFu);
+	return stripTrailingSlashes(dir) + suffix;
+}
 
 #ifdef APPINFO_VDF_TESTING
 std::function<void()>& beforeScopedPublishHook()
@@ -125,19 +196,23 @@ void writeBytes(std::vector<uint8_t>& out, const void* data, size_t n)
 
 struct AppEntry
 {
-	uint32_t appid          = 0;
-	uint32_t info_state     = 2;     // normal
-	uint32_t last_updated   = 0;
-	uint64_t pics_token     = 0;
-	uint8_t  sha[20]        = {0};
-	uint32_t change_number  = 0;
+	uint32_t appid           = 0;
+	uint32_t info_state      = 2;     // normal
+	uint32_t last_updated    = 0;
+	uint64_t pics_token      = 0;
+	uint8_t  sha[20]         = {0};
+	uint32_t change_number   = 0;
 	uint8_t  binary_hash[20] = {0};
-	std::vector<uint8_t> binary_vdf; // v41-indexed (keys are u32 indices)
+	std::vector<uint8_t> binary_vdf;  // v41/v42-indexed (keys are u32 indices)
+	uint8_t  v42_public_only = 0;     // v42 entry metadata byte +0x10
+	std::vector<uint8_t> v42_summary; // v42 AppInfoSummary_t (meta +0x25..)
 };
 
 struct AppInfoFile
 {
-	uint32_t universe = UNIVERSE_PUBLIC;
+	uint32_t universe   = UNIVERSE_PUBLIC;
+	bool     isV42      = false;
+	uint32_t shardIndex = 0;
 
 	std::vector<AppEntry> apps;
 
@@ -274,6 +349,483 @@ bool readV41(const std::string& path, AppInfoFile& out, std::string& err)
 	}
 
 	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Parse v42 sharded file (appcache/appinfo/appinfo_%02x.vdf)
+// ---------------------------------------------------------------------------
+
+bool readV42(const std::string& path, uint32_t expectedShard,
+             AppInfoFile& out, std::string& err)
+{
+	out = AppInfoFile{};
+	out.isV42 = true;
+	out.shardIndex = expectedShard;
+
+	std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+	if (!ifs.is_open())
+	{
+		err = "cannot open " + path;
+		return false;
+	}
+	const auto fileSize = static_cast<size_t>(ifs.tellg());
+	ifs.seekg(0, std::ios::beg);
+	std::vector<uint8_t> buf(fileSize);
+	ifs.read(reinterpret_cast<char*>(buf.data()),
+	         static_cast<std::streamsize>(fileSize));
+	if (!ifs.good() || static_cast<size_t>(ifs.gcount()) != fileSize)
+	{
+		err = "short read";
+		return false;
+	}
+
+	if (fileSize < V42_HEADER_BYTES)
+	{
+		err = "v42 shard too small";
+		return false;
+	}
+
+	const uint32_t magic           = readLE<uint32_t>(buf.data() + 0x00);
+	const uint32_t universe        = readLE<uint32_t>(buf.data() + 0x04);
+	const uint32_t shardIdx        = readLE<uint32_t>(buf.data() + 0x08);
+	const uint32_t numShards       = readLE<uint32_t>(buf.data() + 0x0C);
+	const uint32_t appCount        = readLE<uint32_t>(buf.data() + 0x10);
+	const uint32_t entriesSize     = readLE<uint32_t>(buf.data() + 0x14);
+	const uint32_t stringCount     = readLE<uint32_t>(buf.data() + 0x18);
+	const uint32_t stringTableSize = readLE<uint32_t>(buf.data() + 0x1C);
+	const uint32_t kvDataSize      = readLE<uint32_t>(buf.data() + 0x20);
+	const uint32_t payloadCrc      = readLE<uint32_t>(buf.data() + 0x24);
+	const uint32_t headerCrc       = readLE<uint32_t>(buf.data() + 0x28);
+
+	if (magic != MAGIC_V42)
+	{
+		err = "unsupported shard magic (expected v42)";
+		return false;
+	}
+	if (numShards != SHARD_COUNT_V42)
+	{
+		err = "unexpected v42 shard count";
+		return false;
+	}
+	if (shardIdx != expectedShard)
+	{
+		err = "v42 shard index mismatch";
+		return false;
+	}
+	if (crc32IEEE(buf.data(), 40) != headerCrc)
+	{
+		err = "v42 header CRC32 mismatch";
+		return false;
+	}
+
+	const uint64_t expectedTotal =
+		static_cast<uint64_t>(V42_HEADER_BYTES) +
+		static_cast<uint64_t>(entriesSize) +
+		static_cast<uint64_t>(stringTableSize) +
+		static_cast<uint64_t>(kvDataSize);
+	if (expectedTotal != static_cast<uint64_t>(fileSize))
+	{
+		err = "v42 shard size does not match header sections";
+		return false;
+	}
+
+	const size_t payloadBytes =
+		static_cast<size_t>(entriesSize) + static_cast<size_t>(stringTableSize);
+	if (crc32IEEE(buf.data() + V42_HEADER_BYTES, payloadBytes) != payloadCrc)
+	{
+		err = "v42 payload CRC32 mismatch";
+		return false;
+	}
+
+	out.universe = universe;
+
+	// String table (no count prefix; count comes from header).
+	const size_t stringBase = V42_HEADER_BYTES + static_cast<size_t>(entriesSize);
+	const size_t kvBase = stringBase + static_cast<size_t>(stringTableSize);
+	{
+		const uint8_t* p = buf.data() + stringBase;
+		const uint8_t* end = buf.data() + kvBase;
+		out.strings.reserve(stringCount);
+		out.stringIndex.reserve(stringCount);
+		for (uint32_t i = 0; i < stringCount; ++i)
+		{
+			const uint8_t* nul = static_cast<const uint8_t*>(
+				std::memchr(p, 0, static_cast<size_t>(end - p)));
+			if (!nul)
+			{
+				err = "v42 string table missing terminator";
+				return false;
+			}
+			std::string s(reinterpret_cast<const char*>(p),
+			              static_cast<size_t>(nul - p));
+			out.stringIndex.emplace(s, i);
+			out.strings.push_back(std::move(s));
+			p = nul + 1;
+		}
+		if (p != end)
+		{
+			err = "v42 string table trailing bytes";
+			return false;
+		}
+	}
+
+	// Entries table
+	{
+		size_t pos = V42_HEADER_BYTES;
+		const size_t entriesEnd = stringBase;
+		out.apps.reserve(appCount);
+		for (uint32_t i = 0; i < appCount; ++i)
+		{
+			if (entriesEnd - pos < 16)
+			{
+				err = "v42 entry header truncated";
+				return false;
+			}
+			const uint32_t appid    = readLE<uint32_t>(buf.data() + pos + 0);
+			const uint32_t kvOffset = readLE<uint32_t>(buf.data() + pos + 4);
+			const uint32_t kvSize   = readLE<uint32_t>(buf.data() + pos + 8);
+			const uint32_t metaSize = readLE<uint32_t>(buf.data() + pos + 12);
+			pos += 16;
+
+			if (metaSize < V42_META_FIXED_BYTES + V42_SUMMARY_MIN_BYTES ||
+			    metaSize > entriesEnd - pos)
+			{
+				err = "v42 entry metadata truncated or too small";
+				return false;
+			}
+			if (kvSize < 20 ||
+			    static_cast<uint64_t>(kvOffset) + static_cast<uint64_t>(kvSize) >
+			        static_cast<uint64_t>(kvDataSize))
+			{
+				err = "v42 entry KV slice out of range";
+				return false;
+			}
+
+			const uint8_t* meta = buf.data() + pos;
+			pos += metaSize;
+
+			AppEntry e;
+			e.appid           = appid;
+			e.change_number   = readLE<uint32_t>(meta + 0);
+			e.last_updated    = readLE<uint32_t>(meta + 4);
+			e.pics_token      = readLE<uint64_t>(meta + 8);
+			e.v42_public_only = meta[16];
+			e.info_state      = (e.v42_public_only == 0) ? 2u : 1u;
+			std::memcpy(e.sha, meta + 17, 20);
+			e.v42_summary.assign(meta + V42_META_FIXED_BYTES, meta + metaSize);
+
+			const uint8_t* kvPtr = buf.data() + kvBase + kvOffset;
+			std::memcpy(e.binary_hash, kvPtr, 20);
+			e.binary_vdf.assign(kvPtr + 20, kvPtr + kvSize);
+
+			out.apps.push_back(std::move(e));
+		}
+		if (pos != entriesEnd)
+		{
+			err = "v42 entry table trailing bytes";
+			return false;
+		}
+	}
+
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// V42 AppInfoSummary_t builder (mirrors Steam CAppInfoCache summary builder)
+// ---------------------------------------------------------------------------
+
+uint32_t parseAppTypeEnum(std::string_view s) noexcept
+{
+	if (equalsIgnoreCaseAscii(s, "game"))        return 0x00000001u;
+	if (equalsIgnoreCaseAscii(s, "application")) return 0x00000002u;
+	if (equalsIgnoreCaseAscii(s, "tool"))        return 0x00000004u;
+	if (equalsIgnoreCaseAscii(s, "demo"))        return 0x00000008u;
+	if (equalsIgnoreCaseAscii(s, "media"))       return 0x00000010u;
+	if (equalsIgnoreCaseAscii(s, "dlc"))         return 0x00000020u;
+	if (equalsIgnoreCaseAscii(s, "guide"))       return 0x00000040u;
+	if (equalsIgnoreCaseAscii(s, "driver"))      return 0x00000080u;
+	if (equalsIgnoreCaseAscii(s, "config"))      return 0x00000100u;
+	if (equalsIgnoreCaseAscii(s, "hardware"))    return 0x00000200u;
+	if (equalsIgnoreCaseAscii(s, "franchise"))   return 0x00000400u;
+	if (equalsIgnoreCaseAscii(s, "video"))       return 0x00000800u;
+	if (equalsIgnoreCaseAscii(s, "plugin"))      return 0x00001000u;
+	if (equalsIgnoreCaseAscii(s, "music"))       return 0x00002000u;
+	if (equalsIgnoreCaseAscii(s, "series"))      return 0x00004000u;
+	if (equalsIgnoreCaseAscii(s, "comic"))       return 0x00008000u;
+	if (equalsIgnoreCaseAscii(s, "beta"))        return 0x00010000u;
+	if (equalsIgnoreCaseAscii(s, "shortcut"))    return 0x40000000u;
+	return 0u;
+}
+
+int32_t parseReleaseStateEnum(std::string_view s) noexcept
+{
+	if (equalsIgnoreCaseAscii(s, "unknown"))     return 0;
+	if (equalsIgnoreCaseAscii(s, "unavailable")) return 1;
+	if (equalsIgnoreCaseAscii(s, "prerelease"))  return 2;
+	if (equalsIgnoreCaseAscii(s, "preloadonly")) return 3;
+	if (equalsIgnoreCaseAscii(s, "released"))    return 4;
+	if (equalsIgnoreCaseAscii(s, "disabled"))    return 5;
+	return 0;
+}
+
+int32_t parseDecimalAtoi(const std::string& s) noexcept
+{
+	if (s.empty()) return 0;
+	return static_cast<int32_t>(std::strtoll(s.c_str(), nullptr, 10));
+}
+
+bool skipKvTextObject(KvText::Lexer& lex, unsigned int depth = 0)
+{
+	if (depth > 128) return false;
+	std::string tok;
+	while (true)
+	{
+		const auto t = lex.next(tok);
+		if (t == KvText::Lexer::Tok::CloseBrace) return true;
+		if (t == KvText::Lexer::Tok::End || t == KvText::Lexer::Tok::Invalid)
+			return false;
+		if (t != KvText::Lexer::Tok::String) return false;
+		const auto vt = lex.next(tok);
+		if (vt == KvText::Lexer::Tok::String) continue;
+		if (vt == KvText::Lexer::Tok::OpenBrace)
+		{
+			if (!skipKvTextObject(lex, depth + 1)) return false;
+			continue;
+		}
+		return false;
+	}
+}
+
+std::vector<uint8_t> buildV42Summary(uint32_t appid, const std::string& wire)
+{
+	bool hasCommon = false;
+	bool hasType = false;
+	bool hasParent = false;
+	bool hasExfgls = false;
+	bool hasReleaseState = false;
+	bool hasReleaseStateOverride = false;
+	bool hasReleaseStateSteamChina = false;
+	bool hasOverrideCountries = false;
+	bool hasOverrideInverse = false;
+
+	std::string typeStr;
+	std::string parentStr;
+	std::string exfglsStr;
+	std::string releaseStateStr;
+	std::string releaseStateOverrideStr;
+	std::string releaseStateSteamChinaStr;
+	std::string overrideCountries;
+	std::string overrideInverseStr;
+	std::vector<uint32_t> additionalApps;
+
+	KvText::Lexer lex(KvText::trimmed(wire));
+	std::string tok;
+	if (lex.next(tok) == KvText::Lexer::Tok::String &&
+	    equalsIgnoreCaseAscii(tok, "appinfo") &&
+	    lex.next(tok) == KvText::Lexer::Tok::OpenBrace)
+	{
+		std::string key;
+		while (true)
+		{
+			const auto kt = lex.next(key);
+			if (kt == KvText::Lexer::Tok::CloseBrace ||
+			    kt == KvText::Lexer::Tok::End ||
+			    kt == KvText::Lexer::Tok::Invalid)
+				break;
+			if (kt != KvText::Lexer::Tok::String) break;
+
+			std::string val;
+			const auto vt = lex.next(val);
+			if (vt == KvText::Lexer::Tok::String) continue;
+			if (vt != KvText::Lexer::Tok::OpenBrace) break;
+
+			if (!hasCommon && equalsIgnoreCaseAscii(key, "common"))
+			{
+				hasCommon = true;
+				std::string ck;
+				while (true)
+				{
+					const auto ckt = lex.next(ck);
+					if (ckt == KvText::Lexer::Tok::CloseBrace ||
+					    ckt == KvText::Lexer::Tok::End ||
+					    ckt == KvText::Lexer::Tok::Invalid)
+						break;
+					if (ckt != KvText::Lexer::Tok::String) break;
+					std::string cv;
+					const auto cvt = lex.next(cv);
+					if (cvt == KvText::Lexer::Tok::OpenBrace)
+					{
+						if (!skipKvTextObject(lex, 1)) break;
+						continue;
+					}
+					if (cvt != KvText::Lexer::Tok::String) break;
+
+					if (!hasType && equalsIgnoreCaseAscii(ck, "type"))
+					{
+						hasType = true;
+						typeStr = std::move(cv);
+					}
+					else if (!hasParent && equalsIgnoreCaseAscii(ck, "parent"))
+					{
+						hasParent = true;
+						parentStr = std::move(cv);
+					}
+					else if (!hasExfgls && equalsIgnoreCaseAscii(ck, "exfgls"))
+					{
+						hasExfgls = true;
+						exfglsStr = std::move(cv);
+					}
+					else if (!hasReleaseState &&
+					         equalsIgnoreCaseAscii(ck, "releasestate"))
+					{
+						hasReleaseState = true;
+						releaseStateStr = std::move(cv);
+					}
+					else if (!hasReleaseStateOverride &&
+					         equalsIgnoreCaseAscii(ck, "releasestateoverride"))
+					{
+						hasReleaseStateOverride = true;
+						releaseStateOverrideStr = std::move(cv);
+					}
+					else if (!hasReleaseStateSteamChina &&
+					         equalsIgnoreCaseAscii(ck, "releasestatesteamchina"))
+					{
+						hasReleaseStateSteamChina = true;
+						releaseStateSteamChinaStr = std::move(cv);
+					}
+					else if (!hasOverrideCountries &&
+					         equalsIgnoreCaseAscii(ck, "releasestateoverridecountries"))
+					{
+						hasOverrideCountries = true;
+						overrideCountries = std::move(cv);
+					}
+					else if (!hasOverrideInverse &&
+					         equalsIgnoreCaseAscii(ck, "releasestateoverrideinverse"))
+					{
+						hasOverrideInverse = true;
+						overrideInverseStr = std::move(cv);
+					}
+				}
+			}
+			else if (equalsIgnoreCaseAscii(key, "extended"))
+			{
+				bool seenAdditional = false;
+				std::string ek;
+				while (true)
+				{
+					const auto ekt = lex.next(ek);
+					if (ekt == KvText::Lexer::Tok::CloseBrace ||
+					    ekt == KvText::Lexer::Tok::End ||
+					    ekt == KvText::Lexer::Tok::Invalid)
+						break;
+					if (ekt != KvText::Lexer::Tok::String) break;
+					std::string ev;
+					const auto evt = lex.next(ev);
+					if (evt == KvText::Lexer::Tok::String) continue;
+					if (evt != KvText::Lexer::Tok::OpenBrace) break;
+
+					if (!seenAdditional &&
+					    equalsIgnoreCaseAscii(ek, "additionalcontentforapps"))
+					{
+						seenAdditional = true;
+						std::string ak;
+						while (true)
+						{
+							const auto akt = lex.next(ak);
+							if (akt == KvText::Lexer::Tok::CloseBrace ||
+							    akt == KvText::Lexer::Tok::End ||
+							    akt == KvText::Lexer::Tok::Invalid)
+								break;
+							if (akt != KvText::Lexer::Tok::String) break;
+							const uint32_t parsedId =
+								static_cast<uint32_t>(parseDecimalAtoi(ak));
+							if (parsedId != 0 && parsedId != appid)
+								additionalApps.push_back(parsedId);
+							std::string av;
+							const auto avt = lex.next(av);
+							if (avt == KvText::Lexer::Tok::OpenBrace)
+							{
+								if (!skipKvTextObject(lex, 2)) break;
+							}
+							else if (avt != KvText::Lexer::Tok::String)
+							{
+								break;
+							}
+						}
+					}
+					else
+					{
+						if (!skipKvTextObject(lex, 1)) break;
+					}
+				}
+			}
+			else
+			{
+				if (!skipKvTextObject(lex, 0)) break;
+			}
+		}
+	}
+
+	uint32_t appType = 0;
+	uint32_t parentAppId = 0;
+	uint8_t exfgls = 0;
+	int32_t releaseState = 0;
+	int32_t releaseStateOverride = 0;
+	int32_t releaseStateSteamChina = 0;
+	uint8_t overrideInverse = 0;
+	std::string countries;
+
+	if (hasCommon)
+	{
+		appType = hasType ? parseAppTypeEnum(typeStr) : 0u;
+		parentAppId = hasParent
+			? static_cast<uint32_t>(parseDecimalAtoi(parentStr)) : 0u;
+		exfgls = (hasExfgls && parseDecimalAtoi(exfglsStr) != 0) ? 1u : 0u;
+
+		releaseState = hasReleaseState
+			? parseReleaseStateEnum(releaseStateStr) : 4; // "released"
+		releaseStateOverride = hasReleaseStateOverride
+			? parseReleaseStateEnum(releaseStateOverrideStr) : 0; // "unknown"
+		const int32_t steamChinaDefault = (appType == 0x100u) ? releaseState : 1;
+		releaseStateSteamChina = hasReleaseStateSteamChina
+			? parseReleaseStateEnum(releaseStateSteamChinaStr)
+			: steamChinaDefault;
+
+		if (releaseStateOverride != releaseState && releaseStateOverride != 0)
+		{
+			if (!overrideCountries.empty())
+			{
+				countries = std::move(overrideCountries);
+				overrideInverse =
+					(hasOverrideInverse &&
+					 parseDecimalAtoi(overrideInverseStr) != 0) ? 1u : 0u;
+			}
+			else
+			{
+				releaseStateOverride = 0;
+			}
+		}
+		else
+		{
+			releaseStateOverride = 0;
+		}
+	}
+
+	std::vector<uint8_t> out;
+	out.reserve(V42_SUMMARY_MIN_BYTES + additionalApps.size() * 4 + countries.size());
+	writeLE<uint32_t>(out, appType);
+	writeLE<uint32_t>(out, parentAppId);
+	out.push_back(exfgls);
+	writeLE<uint32_t>(out, static_cast<uint32_t>(additionalApps.size()));
+	for (const uint32_t id : additionalApps)
+		writeLE<uint32_t>(out, id);
+	writeLE<int32_t>(out, releaseState);
+	writeLE<int32_t>(out, releaseStateOverride);
+	writeLE<int32_t>(out, releaseStateSteamChina);
+	out.push_back(overrideInverse);
+	writeBytes(out, countries.data(), countries.size());
+	out.push_back(0);
+	return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -535,6 +1087,93 @@ bool writeV41(const std::string& path, const AppInfoFile& f, std::string& err)
 		reinterpret_cast<const char*>(out.data()), out.size(), err);
 }
 
+bool serializeV42(const AppInfoFile& f, std::vector<uint8_t>& out)
+{
+	std::vector<size_t> order(f.apps.size());
+	for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+	std::sort(order.begin(), order.end(),
+	          [&f](size_t a, size_t b) { return f.apps[a].appid < f.apps[b].appid; });
+
+	std::vector<uint8_t> entriesBuf;
+	std::vector<uint8_t> kvBuf;
+	entriesBuf.reserve(f.apps.size() * 88);
+	kvBuf.reserve(f.apps.size() * 1024);
+
+	for (const size_t idx : order)
+	{
+		const AppEntry& e = f.apps[idx];
+		if (e.v42_summary.size() < V42_SUMMARY_MIN_BYTES)
+			return false;
+
+		const uint32_t kvOffset = static_cast<uint32_t>(kvBuf.size());
+		const uint32_t kvSize = static_cast<uint32_t>(20 + e.binary_vdf.size());
+		writeBytes(kvBuf, e.binary_hash, 20);
+		writeBytes(kvBuf, e.binary_vdf.data(), e.binary_vdf.size());
+
+		const uint32_t metaSize = static_cast<uint32_t>(
+			V42_META_FIXED_BYTES + e.v42_summary.size());
+		writeLE<uint32_t>(entriesBuf, e.appid);
+		writeLE<uint32_t>(entriesBuf, kvOffset);
+		writeLE<uint32_t>(entriesBuf, kvSize);
+		writeLE<uint32_t>(entriesBuf, metaSize);
+		writeLE<uint32_t>(entriesBuf, e.change_number);
+		writeLE<uint32_t>(entriesBuf, e.last_updated);
+		writeLE<uint64_t>(entriesBuf, e.pics_token);
+		entriesBuf.push_back(e.v42_public_only);
+		writeBytes(entriesBuf, e.sha, 20);
+		writeBytes(entriesBuf, e.v42_summary.data(), e.v42_summary.size());
+	}
+
+	std::vector<uint8_t> stringsBuf;
+	stringsBuf.reserve(f.strings.size() * 16);
+	for (const auto& s : f.strings)
+	{
+		writeBytes(stringsBuf, s.data(), s.size());
+		stringsBuf.push_back(0);
+	}
+
+	const uint32_t entriesSize = static_cast<uint32_t>(entriesBuf.size());
+	const uint32_t stringTableSize = static_cast<uint32_t>(stringsBuf.size());
+	const uint32_t kvDataSize = static_cast<uint32_t>(kvBuf.size());
+
+	out.clear();
+	out.reserve(V42_HEADER_BYTES + entriesBuf.size() + stringsBuf.size() + kvBuf.size());
+	writeLE<uint32_t>(out, MAGIC_V42);
+	writeLE<uint32_t>(out, f.universe);
+	writeLE<uint32_t>(out, f.shardIndex);
+	writeLE<uint32_t>(out, SHARD_COUNT_V42);
+	writeLE<uint32_t>(out, static_cast<uint32_t>(f.apps.size()));
+	writeLE<uint32_t>(out, entriesSize);
+	writeLE<uint32_t>(out, static_cast<uint32_t>(f.strings.size()));
+	writeLE<uint32_t>(out, stringTableSize);
+	writeLE<uint32_t>(out, kvDataSize);
+	writeLE<uint32_t>(out, 0u); // payload_crc32 placeholder
+	writeLE<uint32_t>(out, 0u); // header_crc32 placeholder
+	writeBytes(out, entriesBuf.data(), entriesBuf.size());
+	writeBytes(out, stringsBuf.data(), stringsBuf.size());
+	writeBytes(out, kvBuf.data(), kvBuf.size());
+
+	const uint32_t payloadCrc = crc32IEEE(
+		out.data() + V42_HEADER_BYTES,
+		entriesBuf.size() + stringsBuf.size());
+	std::memcpy(out.data() + 0x24, &payloadCrc, sizeof(payloadCrc));
+	const uint32_t headerCrc = crc32IEEE(out.data(), 40);
+	std::memcpy(out.data() + 0x28, &headerCrc, sizeof(headerCrc));
+	return true;
+}
+
+bool writeV42(const std::string& path, const AppInfoFile& f, std::string& err)
+{
+	std::vector<uint8_t> out;
+	if (!serializeV42(f, out))
+	{
+		err = "cannot serialize v42 shard";
+		return false;
+	}
+	return AtomicFile::write(path,
+		reinterpret_cast<const char*>(out.data()), out.size(), err);
+}
+
 // ---------------------------------------------------------------------------
 // High-level inject
 // ---------------------------------------------------------------------------
@@ -605,14 +1244,19 @@ bool mergeAppImpl(AppInfoFile& f,
 
 	// Build the new entry.
 	AppEntry ne;
-	ne.appid         = appid;
-	ne.info_state    = 2;  // normal
-	ne.last_updated  = 0;
-	ne.pics_token    = 0;
+	ne.appid           = appid;
+	ne.info_state      = 2;  // normal
+	ne.last_updated    = 0;
+	ne.pics_token      = 0;
+	ne.v42_public_only = 0;
 	std::memcpy(ne.sha, sha.data(), 20);
 	ne.change_number = changeNumber;
 	Sha1::digest(indexed.data(), indexed.size(), ne.binary_hash);
 	ne.binary_vdf    = std::move(indexed);
+	if (f.isV42)
+	{
+		ne.v42_summary = buildV42Summary(appid, wireBuffer);
+	}
 
 	// Replace existing entry by appid, or append.
 	bool replaced = false;
@@ -731,7 +1375,7 @@ bool loadCachedBuffer(const std::string& metaPath, uint32_t expectedAppId,
 
 std::string appInfoLockPath(const std::string& path)
 {
-	return path + ".slssteam.lock";
+	return stripTrailingSlashes(path) + ".slssteam.lock";
 }
 
 std::string rollbackPath(const std::string& path)
@@ -746,6 +1390,15 @@ bool hasV41Magic(const std::string& path)
 	uint8_t bytes[sizeof(uint32_t)]{};
 	if (!ifs.read(reinterpret_cast<char*>(bytes), sizeof(bytes))) return false;
 	return readLE<uint32_t>(bytes) == MAGIC_V41;
+}
+
+bool hasV42Magic(const std::string& path)
+{
+	std::ifstream ifs(path, std::ios::binary);
+	if (!ifs.is_open()) return false;
+	uint8_t bytes[sizeof(uint32_t)]{};
+	if (!ifs.read(reinterpret_cast<char*>(bytes), sizeof(bytes))) return false;
+	return readLE<uint32_t>(bytes) == MAGIC_V42;
 }
 
 std::string recoveryPath(const std::string& path)
@@ -896,6 +1549,174 @@ bool publishCheckedIfUnchanged(const std::string& path,
 	return true;
 }
 
+bool readV42WithRecovery(const std::string& shardPath, uint32_t shardIndex,
+                         AppInfoFile& out, std::string& err)
+{
+	if (readV42(shardPath, shardIndex, out, err)) return true;
+	const std::string originalError = err;
+	if (!hasV42Magic(shardPath)) return false;
+
+	const auto previousPath = rollbackPath(shardPath);
+	AppInfoFile previous;
+	std::string previousError;
+	if (readV42(previousPath, shardIndex, previous, previousError))
+	{
+		std::error_code ec;
+		const auto corruptPath = recoveryPath(shardPath);
+		std::filesystem::rename(shardPath, corruptPath, ec);
+		if (!ec)
+		{
+			std::filesystem::rename(previousPath, shardPath, ec);
+			if (!ec)
+			{
+				out = std::move(previous);
+				g_pLog->warn("AppInfoVdf: restored previous valid v42 shard %02x "
+				             "after parse failure (%s)\n",
+				             shardIndex, originalError.c_str());
+				return true;
+			}
+			std::error_code restoreEc;
+			std::filesystem::rename(corruptPath, shardPath, restoreEc);
+		}
+	}
+
+	(void)quarantineCurrent(shardPath);
+	err = originalError;
+	return false;
+}
+
+bool readOrInitShardV42(const std::string& shardPath, uint32_t shardIndex,
+                        AppInfoFile& out, bool& existed,
+                        AtomicFile::FileIdentity& identity, std::string& err)
+{
+	std::error_code ec;
+	existed = std::filesystem::exists(shardPath, ec);
+	if (ec)
+	{
+		err = "cannot stat " + shardPath + ": " + ec.message();
+		return false;
+	}
+	if (!existed)
+	{
+		out = AppInfoFile{};
+		out.universe = UNIVERSE_PUBLIC;
+		out.isV42 = true;
+		out.shardIndex = shardIndex;
+		identity = AtomicFile::FileIdentity{};
+		return true;
+	}
+	if (!readV42WithRecovery(shardPath, shardIndex, out, err))
+		return false;
+	if (!AtomicFile::readIdentity(shardPath, identity))
+	{
+		err = "cannot identify " + shardPath;
+		return false;
+	}
+	return true;
+}
+
+bool validateV42Serialized(const std::string& shardPath, uint32_t shardIndex,
+                           const std::vector<uint8_t>& serialized,
+                           std::string& err)
+{
+	static std::atomic<unsigned long> validationSequence{0};
+	const std::string validationPath = shardPath + ".slssteam-validate." +
+		std::to_string(static_cast<long long>(::getpid())) + "." +
+		std::to_string(validationSequence.fetch_add(1, std::memory_order_relaxed));
+	if (!AtomicFile::write(validationPath,
+		reinterpret_cast<const char*>(serialized.data()), serialized.size(), err))
+		return false;
+	AppInfoFile validation;
+	std::string validationError;
+	const bool valid = readV42(validationPath, shardIndex, validation, validationError);
+	std::error_code cleanupError;
+	std::filesystem::remove(validationPath, cleanupError);
+	if (!valid)
+	{
+		err = "pre-publish v42 validation failed: " + validationError;
+		return false;
+	}
+	if (cleanupError)
+	{
+		err = "cannot remove pre-publish validation file: " +
+			cleanupError.message();
+		return false;
+	}
+	return true;
+}
+
+bool publishV42Checked(const std::string& shardPath, uint32_t shardIndex,
+                       const AppInfoFile& file, bool existed, std::string& err)
+{
+	if (existed && !snapshotBeforeWrite(shardPath, err)) return false;
+	if (!writeV42(shardPath, file, err)) return false;
+
+	AppInfoFile verify;
+	std::string verifyError;
+	if (readV42(shardPath, shardIndex, verify, verifyError)) return true;
+
+	(void)quarantineCurrent(shardPath);
+	if (existed)
+	{
+		std::error_code ec;
+		std::filesystem::rename(rollbackPath(shardPath), shardPath, ec);
+		err = "post-write v42 validation failed: " + verifyError;
+		if (ec) err += "; rollback failed: " + ec.message();
+	}
+	else
+	{
+		err = "post-write v42 validation failed: " + verifyError;
+	}
+	return false;
+}
+
+struct PreparedV42Shard
+{
+	uint32_t shardIndex = 0;
+	std::string path;
+	bool existed = false;
+	AtomicFile::FileIdentity identity{};
+	std::vector<uint8_t> serialized;
+};
+
+bool publishV42PreparedBatch(const std::vector<PreparedV42Shard>& shards,
+                             bool createRollback, std::string& err)
+{
+	if (shards.empty()) return true;
+	AtomicFile::DeferSync deferSync;
+	for (const auto& s : shards)
+	{
+		if (createRollback && s.existed && !snapshotBeforeWrite(s.path, err))
+			return false;
+
+#ifdef APPINFO_VDF_TESTING
+		{
+			auto hook = std::move(beforeScopedPublishHook());
+			beforeScopedPublishHook() = nullptr;
+			if (hook) hook();
+		}
+#endif
+
+		if (s.existed)
+		{
+			if (!AtomicFile::writeIfUnchanged(
+				s.path, s.identity,
+				reinterpret_cast<const char*>(s.serialized.data()),
+				s.serialized.size(), err))
+				return false;
+		}
+		else
+		{
+			if (!AtomicFile::writeIfAbsent(
+				s.path,
+				reinterpret_cast<const char*>(s.serialized.data()),
+				s.serialized.size(), err))
+				return false;
+		}
+	}
+	return true;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -906,18 +1727,27 @@ std::string findExistingPath()
 {
 	const char* home = std::getenv("HOME");
 	if (!home) return {};
-	static const char* suffixes[] = {
-		"/.steam/steam/appcache/appinfo.vdf",
-		"/.steam/debian-installation/appcache/appinfo.vdf",
-		"/.local/share/Steam/appcache/appinfo.vdf",
+	static const char* roots[] = {
+		"/.steam/steam",
+		"/.steam/debian-installation",
+		"/.local/share/Steam",
 	};
-	for (const char* suffix : suffixes)
+	for (const char* root : roots)
 	{
-		const std::string candidate = std::string(home) + suffix;
+		const std::string base = std::string(home) + root + "/appcache/";
 		// The PICS callbacks call this on Steam's CM thread; a path that
 		// cannot be resolved (a symlink loop, no permission) is skipped.
+		// Match Steam's own precedence in CAppInfoCache::ThreadedReadFromDisk:
+		// legacy monolithic appinfo.vdf first (if present for migration),
+		// otherwise the sharded v42 appcache/appinfo/ directory.
 		std::error_code ec;
-		if (std::filesystem::exists(candidate, ec)) return candidate;
+		const std::string legacy = base + "appinfo.vdf";
+		if (std::filesystem::is_regular_file(legacy, ec) && !ec)
+			return legacy;
+		ec.clear();
+		const std::string sharded = base + "appinfo";
+		if (std::filesystem::is_directory(sharded, ec) && !ec)
+			return sharded;
 	}
 	return {};
 }
@@ -934,6 +1764,39 @@ bool injectApp(const std::string& path,
 		g_pLog->info("AppInfoVdf: another writer owns %s; skipping app=%u\n",
 		              appInfoLockPath(path).c_str(), appid);
 		return false;
+	}
+
+	if (isShardedDir(path))
+	{
+		const uint32_t shard = shardIndexForApp(appid);
+		const std::string sPath = shardFilePath(path, shard);
+		std::string err;
+		AppInfoFile file;
+		bool existed = false;
+		AtomicFile::FileIdentity identity{};
+		if (!readOrInitShardV42(sPath, shard, file, existed, identity, err))
+		{
+			g_pLog->warn("AppInfoVdf: cannot read %s for app=%u: %s\n",
+			             sPath.c_str(), appid, err.c_str());
+			return false;
+		}
+		bool changed = false;
+		if (!mergeAppImpl(file, appid, changeNumber, sha, wireBuffer,
+		                  changed, err))
+		{
+			g_pLog->warn("AppInfoVdf: injectApp(%u) failed: %s\n",
+			             appid, err.c_str());
+			return false;
+		}
+		if (changed && !publishV42Checked(sPath, shard, file, existed, err))
+		{
+			g_pLog->warn("AppInfoVdf: publish app=%u failed: %s\n",
+			             appid, err.c_str());
+			return false;
+		}
+		g_pLog->info("AppInfoVdf: injected app=%u change=%u into %s\n",
+		             appid, changeNumber, sPath.c_str());
+		return true;
 	}
 
 	std::string err;
@@ -989,18 +1852,6 @@ void recordEntries(std::unordered_map<uint32_t, HeldEntry>& into,
 	std::lock_guard<std::mutex> lock(g_heldEntriesMu);
 	for (auto& [appId, entry] : entries) into[appId] = std::move(entry);
 	publishSplicedAppsLocked();
-}
-
-bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept
-{
-	if (a.size() != b.size()) return false;
-	for (size_t i = 0; i < a.size(); ++i)
-	{
-		if (Ascii::toLower(static_cast<unsigned char>(a[i])) !=
-		    Ascii::toLower(static_cast<unsigned char>(b[i])))
-			return false;
-	}
-	return true;
 }
 
 bool wireHasDepots(const std::string& wire) noexcept
@@ -1200,22 +2051,6 @@ int injectAllCached(const std::string& path)
 		return 0;
 	}
 
-	AppInfoFile file;
-	std::string readError;
-	if (!readWithRecovery(path, file, readError))
-	{
-		g_pLog->warn("AppInfoVdf: refusing to modify %s: %s\n",
-		             path.c_str(), readError.c_str());
-		return 0;
-	}
-	AtomicFile::FileIdentity inputIdentity{};
-	if (!AtomicFile::readIdentity(path, inputIdentity))
-	{
-		g_pLog->warn("AppInfoVdf: cannot identify %s for the cache splice\n",
-		             path.c_str());
-		return 0;
-	}
-
 	const auto managed = g_config.managedAppIds.get();
 	const auto active = g_config.addedAppIds.get();
 	const std::string quarantineSuffix =
@@ -1252,6 +2087,119 @@ int injectAllCached(const std::string& path)
 	          [](const CachedMetadata& a, const CachedMetadata& b) {
 			  return a.path < b.path;
 	          });
+
+	if (isShardedDir(path))
+	{
+		std::map<uint32_t, std::vector<CachedBuffer>> byShard;
+		for (const auto& record : metadata)
+		{
+			const auto& metaPath = record.path;
+			const auto fname = metaPath.filename().string();
+			const uint32_t expectedAppId = record.appId;
+
+			CachedBuffer cb;
+			std::string err;
+			if (managed.count(expectedAppId) == 0)
+			{
+				g_pLog->infoOnce("AppInfoVdf: skipping orphan cache app=%u (%s)\n",
+				                expectedAppId, fname.c_str());
+				continue;
+			}
+			if (!loadCachedBuffer(metaPath.string(), expectedAppId, cb, err))
+			{
+				g_pLog->debug("AppInfoVdf: skip %s: %s\n",
+				              fname.c_str(), err.c_str());
+				continue;
+			}
+			byShard[shardIndexForApp(cb.appid)].push_back(std::move(cb));
+		}
+
+		std::vector<PreparedV42Shard> prepared;
+		std::vector<std::pair<uint32_t, HeldEntry>> spliced;
+		int injected = 0;
+		for (const auto& [shard, buffers] : byShard)
+		{
+			const std::string sPath = shardFilePath(path, shard);
+			AppInfoFile file;
+			bool existed = false;
+			AtomicFile::FileIdentity identity{};
+			std::string readError;
+			if (!readOrInitShardV42(sPath, shard, file, existed, identity, readError))
+			{
+				g_pLog->warn("AppInfoVdf: refusing to modify %s: %s\n",
+				             sPath.c_str(), readError.c_str());
+				continue;
+			}
+
+			bool shardChanged = false;
+			for (const auto& cb : buffers)
+			{
+				bool entryChanged = false;
+				std::string err;
+				if (mergeAppImpl(file, cb.appid, cb.change_number, cb.sha, cb.buffer,
+				                 entryChanged, err))
+				{
+					++injected;
+					shardChanged = shardChanged || entryChanged;
+					spliced.push_back({cb.appid, {cb.change_number, cb.sha, cb.buffer.size()}});
+				}
+				else
+				{
+					g_pLog->debug("AppInfoVdf: skip app=%u during v42 merge: %s\n",
+					              cb.appid, err.c_str());
+				}
+			}
+
+			if (shardChanged)
+			{
+				PreparedV42Shard ps;
+				ps.shardIndex = shard;
+				ps.path = sPath;
+				ps.existed = existed;
+				ps.identity = identity;
+				std::string serErr;
+				if (!serializeV42(file, ps.serialized) ||
+				    !validateV42Serialized(sPath, shard, ps.serialized, serErr))
+				{
+					g_pLog->warn("AppInfoVdf: v42 shard %02x validation failed: %s\n",
+					             shard, serErr.empty() ? "serialization failed" : serErr.c_str());
+					return 0;
+				}
+				prepared.push_back(std::move(ps));
+			}
+		}
+
+		std::string writeError;
+		if (!publishV42PreparedBatch(prepared, /*createRollback=*/true, writeError))
+		{
+			g_pLog->warn("AppInfoVdf: v42 transaction aborted after %d entries: %s\n",
+			             injected, writeError.c_str());
+			return 0;
+		}
+		recordEntries(g_heldEntries, std::move(spliced));
+		if (injected > 0)
+		{
+			g_pLog->debug("AppInfoVdf: injectAllCached (v42) -> %d entries across %zu shard(s)\n",
+			              injected, byShard.size());
+		}
+		return injected;
+	}
+
+	AppInfoFile file;
+	std::string readError;
+	if (!readWithRecovery(path, file, readError))
+	{
+		g_pLog->warn("AppInfoVdf: refusing to modify %s: %s\n",
+		             path.c_str(), readError.c_str());
+		return 0;
+	}
+	AtomicFile::FileIdentity inputIdentity{};
+	if (!AtomicFile::readIdentity(path, inputIdentity))
+	{
+		g_pLog->warn("AppInfoVdf: cannot identify %s for the cache splice\n",
+		             path.c_str());
+		return 0;
+	}
 
 	std::vector<std::pair<uint32_t, HeldEntry>> spliced;
 	int injected = 0;
@@ -1336,6 +2284,91 @@ int injectCachedApps(const std::string& path,
 	{
 		g_pLog->info("AppInfoVdf: provision cache is busy; skipping live splice\n");
 		return 0;
+	}
+
+	if (isShardedDir(path))
+	{
+		const auto managed = g_config.managedAppIds.get();
+		const auto cacheDir = g_config.getDir() + "/cache";
+		std::map<uint32_t, std::vector<CachedBuffer>> byShard;
+		for (const uint32_t appId : requestedApps)
+		{
+			if (appId == 0 || managed.count(appId) == 0) continue;
+			const std::string metaPath = cacheDir + "/picsbuffer_" +
+				std::to_string(appId) + ".yaml";
+			CachedBuffer cb;
+			std::string err;
+			if (!loadCachedBuffer(metaPath, appId, cb, err))
+			{
+				g_pLog->warn("AppInfoVdf: live splice rejected cache pair for "
+				             "app=%u: %s\n", appId, err.c_str());
+				continue;
+			}
+			byShard[shardIndexForApp(cb.appid)].push_back(std::move(cb));
+		}
+
+		std::vector<PreparedV42Shard> prepared;
+		std::vector<std::pair<uint32_t, HeldEntry>> spliced;
+		int injected = 0;
+		for (const auto& [shard, buffers] : byShard)
+		{
+			const std::string sPath = shardFilePath(path, shard);
+			AppInfoFile file;
+			bool existed = false;
+			AtomicFile::FileIdentity identity{};
+			std::string readError;
+			if (!readOrInitShardV42(sPath, shard, file, existed, identity, readError))
+			{
+				g_pLog->warn("AppInfoVdf: cannot read %s for the live splice: %s\n",
+				             sPath.c_str(), readError.c_str());
+				return 0;
+			}
+
+			bool shardChanged = false;
+			for (const auto& cb : buffers)
+			{
+				bool entryChanged = false;
+				std::string err;
+				if (!mergeAppImpl(file, cb.appid, cb.change_number, cb.sha, cb.buffer,
+				                  entryChanged, err))
+				{
+					g_pLog->warn("AppInfoVdf: live splice could not merge app=%u: %s\n",
+					             cb.appid, err.c_str());
+					continue;
+				}
+				++injected;
+				shardChanged = shardChanged || entryChanged;
+				spliced.push_back({cb.appid, {cb.change_number, cb.sha, cb.buffer.size()}});
+			}
+
+			if (shardChanged)
+			{
+				PreparedV42Shard ps;
+				ps.shardIndex = shard;
+				ps.path = sPath;
+				ps.existed = existed;
+				ps.identity = identity;
+				std::string serErr;
+				if (!serializeV42(file, ps.serialized) ||
+				    !validateV42Serialized(sPath, shard, ps.serialized, serErr))
+				{
+					g_pLog->warn("AppInfoVdf: scoped v42 validation failed for shard %02x: %s\n",
+					             shard, serErr.empty() ? "serialization failed" : serErr.c_str());
+					return 0;
+				}
+				prepared.push_back(std::move(ps));
+			}
+		}
+
+		std::string writeError;
+		if (!publishV42PreparedBatch(prepared, /*createRollback=*/false, writeError))
+		{
+			g_pLog->warn("AppInfoVdf: scoped v42 transaction aborted: %s\n",
+			             writeError.c_str());
+			return 0;
+		}
+		recordEntries(g_stagedEntries, std::move(spliced));
+		return injected;
 	}
 
 	AppInfoFile file;
@@ -1427,6 +2460,110 @@ int injectValidatedMetadataAppsGuarded(
 		return 0;
 	}
 	if (guard != nullptr && !guard(context)) return 0;
+
+	if (isShardedDir(path))
+	{
+		std::map<uint32_t, std::vector<const MetadataApp*>> byShard;
+		for (const MetadataApp& app : metadataApps)
+		{
+			if (app.appid == 0)
+			{
+				g_pLog->warn("AppInfoVdf: DLC metadata record has no appid; skipped\n");
+				continue;
+			}
+			byShard[shardIndexForApp(app.appid)].push_back(&app);
+		}
+
+		std::vector<PreparedV42Shard> prepared;
+		std::vector<std::pair<uint32_t, HeldEntry>> splicedDepotEntries;
+		int accounted = 0;
+		for (const auto& [shard, apps] : byShard)
+		{
+			const std::string sPath = shardFilePath(path, shard);
+			AppInfoFile file;
+			bool existed = false;
+			AtomicFile::FileIdentity identity{};
+			std::string error;
+			if (!readOrInitShardV42(sPath, shard, file, existed, identity, error))
+				return 0;
+
+			bool shardChanged = false;
+			for (const MetadataApp* appPtr : apps)
+			{
+				const MetadataApp& app = *appPtr;
+				const bool incomingHasDepots = wireHasDepots(app.wireBuffer);
+				const auto existingIt = std::find_if(
+					file.apps.begin(), file.apps.end(),
+					[&app](const AppEntry& entry) { return entry.appid == app.appid; });
+				if (existingIt != file.apps.end())
+				{
+					if (incomingHasDepots &&
+					    existingIt->change_number == app.changeNumber &&
+					    app.sha.size() == 20 &&
+					    std::memcmp(existingIt->sha, app.sha.data(), 20) == 0)
+					{
+						splicedDepotEntries.push_back(
+							{app.appid, {app.changeNumber, app.sha, app.wireBuffer.size()}});
+						++accounted;
+						continue;
+					}
+					if (!incomingHasDepots ||
+					    binaryVdfHasDepots(existingIt->binary_vdf, file))
+					{
+						++accounted;
+						continue;
+					}
+				}
+				bool entryChanged = false;
+				if (!mergeAppImpl(file, app.appid, app.changeNumber, app.sha,
+				                  app.wireBuffer, entryChanged, error))
+				{
+					g_pLog->warn("AppInfoVdf: DLC metadata merge failed for app=%u: %s\n",
+					             app.appid, error.c_str());
+					continue;
+				}
+				++accounted;
+				shardChanged = shardChanged || entryChanged;
+				if (incomingHasDepots)
+				{
+					splicedDepotEntries.push_back(
+						{app.appid, {app.changeNumber, app.sha, app.wireBuffer.size()}});
+				}
+			}
+
+			if (shardChanged)
+			{
+				PreparedV42Shard ps;
+				ps.shardIndex = shard;
+				ps.path = sPath;
+				ps.existed = existed;
+				ps.identity = identity;
+				std::string serErr;
+				if (!serializeV42(file, ps.serialized) ||
+				    !validateV42Serialized(sPath, shard, ps.serialized, serErr))
+				{
+					g_pLog->warn("AppInfoVdf: DLC metadata v42 validation failed for shard %02x: %s\n",
+					             shard, serErr.empty() ? "serialization failed" : serErr.c_str());
+					return 0;
+				}
+				prepared.push_back(std::move(ps));
+			}
+		}
+
+		std::string error;
+		if (!publishV42PreparedBatch(prepared, /*createRollback=*/false, error))
+		{
+			g_pLog->warn("AppInfoVdf: DLC metadata v42 transaction aborted: %s\n",
+			             error.c_str());
+			return 0;
+		}
+		if (!splicedDepotEntries.empty())
+		{
+			recordEntries(guard == nullptr ? g_heldEntries : g_stagedEntries,
+			              std::move(splicedDepotEntries));
+		}
+		return accounted;
+	}
 
 	AppInfoFile file;
 	std::string error;

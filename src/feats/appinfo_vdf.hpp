@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// appinfo.vdf v41 reader/writer.
+// appinfo.vdf v41 & sharded v42 (`appcache/appinfo/appinfo_%02x.vdf`)
+// reader/writer.
 //
-// Steam keeps its product info cache at `<Steam>/appcache/appinfo.vdf`.
-// On boot it reads the entire file into RAM (`ThreadedReadFromDisk`) and
-// every depot/manifest lookup the downloader does goes through that
-// in-memory cache.  For an app the user doesn't own, no entry is ever put
-// in this cache, so the downloader fails fast with `Manifest: 0` and
-// `BYldRequestDepotManifest 'Invalid Parameter'`.
+// Steam keeps its product info cache either as a monolithic v41 file at
+// `<Steam>/appcache/appinfo.vdf` or (on newer clients) as 256 sharded v42
+// files at `<Steam>/appcache/appinfo/appinfo_00.vdf`..`appinfo_ff.vdf`.
+// On boot it reads the cache into RAM (`ThreadedReadFromDisk`) and every
+// depot/manifest lookup the downloader does goes through that in-memory cache.
+// For an app not yet in the cache, no entry is loaded, so the downloader fails
+// fast with `Manifest: 0` and `BYldRequestDepotManifest 'Invalid Parameter'`.
 //
 // Path A.5: between Steam runs, splice synthetic AppInfo entries into
 // `appinfo.vdf` for our AdditionalApps.  The data comes from the PICS
@@ -69,8 +71,10 @@ namespace AppInfoVdf
 		std::string wireBuffer;
 	};
 	using MetadataCommitGuard = bool (*)(void*) noexcept;
-	// Return the first existing Steam appinfo.vdf path from the supported
-	// installation roots, or an empty string when Steam is not bootstrapped.
+	// Return the first existing Steam appinfo cache path (monolithic
+	// `appcache/appinfo.vdf` or sharded `appcache/appinfo/` directory) from
+	// the supported installation roots, or an empty string when Steam is not
+	// bootstrapped.
 	std::string findExistingPath();
 
 	// Append (or replace, by appid) one entry into the on-disk

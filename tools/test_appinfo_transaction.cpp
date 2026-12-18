@@ -529,5 +529,231 @@ int main()
 			{{3001, 12, std::string(4, 'x'), goodWire}}) == 0);
 		assert(readAll(rejectedOnlyAppinfo) == rejectedBaseline);
 	}
+
+	// -----------------------------------------------------------------------
+	// Sharded v42 (`appcache/appinfo/appinfo_%02x.vdf`) regression suite
+	// -----------------------------------------------------------------------
+	{
+		auto mur32Shard = [](uint32_t appid) -> uint32_t {
+			uint32_t h = appid;
+			h ^= h >> 16;
+			h *= 0x85EBCA6Bu;
+			h ^= h >> 13;
+			h *= 0xC2B2AE35u;
+			h ^= h >> 16;
+			return h & 0xFFu;
+		};
+		auto crc32 = [](const uint8_t* p, size_t n) -> uint32_t {
+			uint32_t c = 0xFFFFFFFFu;
+			for (size_t i = 0; i < n; ++i)
+			{
+				c ^= p[i];
+				for (int b = 0; b < 8; ++b)
+					c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+			}
+			return c ^ 0xFFFFFFFFu;
+		};
+		auto shardPathFor = [&](const std::string& dir, uint32_t appid) {
+			char buf[32];
+			std::snprintf(buf, sizeof(buf), "/appinfo_%02x.vdf", mur32Shard(appid));
+			return dir + buf;
+		};
+		auto readU32 = [](const std::string& s, size_t off) -> uint32_t {
+			uint32_t v = 0;
+			std::memcpy(&v, s.data() + off, sizeof(v));
+			return v;
+		};
+
+		// findExistingPath: sharded directory discovered when appinfo.vdf is
+		// absent, and legacy appinfo.vdf takes precedence when present.
+		const std::string fakeSteamAppcache = root + "/.steam/steam/appcache";
+		const std::string fakeSteamSharded = fakeSteamAppcache + "/appinfo";
+		std::filesystem::create_directories(fakeSteamSharded, ec);
+		assert(!ec);
+		assert(AppInfoVdf::findExistingPath() == fakeSteamSharded);
+		createEmptyAppInfo(fakeSteamAppcache + "/appinfo.vdf");
+		assert(AppInfoVdf::findExistingPath() == fakeSteamAppcache + "/appinfo.vdf");
+		std::filesystem::remove(fakeSteamAppcache + "/appinfo.vdf");
+		assert(AppInfoVdf::findExistingPath() == fakeSteamSharded);
+
+		// Boot splice (`injectAllCached`) into an empty sharded v42 directory
+		// creates only the touched shards with valid v42 headers and CRCs.
+		assert(AppInfoVdf::injectAllCached(fakeSteamSharded) == 2);
+		const std::string shard1001 = shardPathFor(fakeSteamSharded, 1001);
+		const std::string shard1002 = shardPathFor(fakeSteamSharded, 1002);
+		assert(std::filesystem::exists(shard1001));
+		assert(std::filesystem::exists(shard1002));
+		const std::string raw1001 = readAll(shard1001);
+		assert(raw1001.size() >= 44);
+		assert(readU32(raw1001, 0x00) == 0x0756442Au);
+		assert(readU32(raw1001, 0x04) == 1u);
+		assert(readU32(raw1001, 0x08) == mur32Shard(1001));
+		assert(readU32(raw1001, 0x0C) == 256u);
+		const uint32_t entSz = readU32(raw1001, 0x14);
+		const uint32_t strSz = readU32(raw1001, 0x1C);
+		const uint32_t kvSz  = readU32(raw1001, 0x20);
+		assert(44u + entSz + strSz + kvSz == raw1001.size());
+		assert(readU32(raw1001, 0x24) == crc32(
+			reinterpret_cast<const uint8_t*>(raw1001.data() + 44), entSz + strSz));
+		assert(readU32(raw1001, 0x28) == crc32(
+			reinterpret_cast<const uint8_t*>(raw1001.data()), 40));
+		// No common block -> 27 zero summary bytes (meta_size == 37 + 27 == 64).
+		assert(readU32(raw1001, 44 + 12) == 64u);
+		for (size_t i = 0; i < 27; ++i)
+			assert(raw1001[44 + 16 + 37 + i] == 0);
+
+		// Idempotent second pass does not rewrite shards.
+		assert(AppInfoVdf::injectAllCached(fakeSteamSharded) == 2);
+		assert(readAll(shard1001) == raw1001);
+		assert(!hasScopedValidationArtifact(fakeSteamSharded));
+
+		// Summary verification for full common + ReleaseStateOverride +
+		// additionalcontentforapps + sorted appid ordering within a shard.
+		const std::string richDir = root + "/appcache/v42-rich";
+		std::filesystem::create_directories(richDir, ec);
+		assert(!ec);
+		const std::string richWire =
+			"\"appinfo\"\n{\n"
+			"\t\"appid\"\t\"4001\"\n"
+			"\t\"common\"\n\t{\n"
+			"\t\t\"type\"\t\"Game\"\n"
+			"\t\t\"parent\"\t\"0\"\n"
+			"\t\t\"exfgls\"\t\"1\"\n"
+			"\t\t\"ReleaseState\"\t\"released\"\n"
+			"\t\t\"ReleaseStateOverride\"\t\"prerelease\"\n"
+			"\t\t\"ReleaseStateOverrideCountries\"\t\"JP\"\n"
+			"\t\t\"ReleaseStateOverrideInverse\"\t\"1\"\n"
+			"\t}\n"
+			"\t\"extended\"\n\t{\n"
+			"\t\t\"additionalcontentforapps\"\n\t\t{\n"
+			"\t\t\t\"4002\"\t\"1\"\n"
+			"\t\t\t\"4001\"\t\"1\"\n"
+			"\t\t}\n"
+			"\t}\n"
+			"}\n";
+		assert(AppInfoVdf::injectApp(
+			richDir, 4001, 99, sha1Of(richWire), richWire));
+		const std::string rawRich = readAll(shardPathFor(richDir, 4001));
+		// Expected AppInfoSummary_t:
+		// type=1, parent=0, exfgls=1, vec_cnt=1, vec=[4002],
+		// rs=4, rs_ovr=2, rs_sc=1, inv=1, countries="JP\0"
+		// size = 4+4+1+4+4+4+4+4+1+3 = 33 -> meta_size = 37 + 33 = 70
+		assert(readU32(rawRich, 44 + 12) == 70u);
+		const size_t sumOff = 44 + 16 + 37;
+		assert(readU32(rawRich, sumOff + 0) == 1u);    // EAppType::game
+		assert(readU32(rawRich, sumOff + 4) == 0u);    // parent
+		assert(static_cast<uint8_t>(rawRich[sumOff + 8]) == 1u); // exfgls
+		assert(readU32(rawRich, sumOff + 9) == 1u);    // additionalApps count
+		assert(readU32(rawRich, sumOff + 13) == 4002u);
+		assert(readU32(rawRich, sumOff + 17) == 4u);   // released
+		assert(readU32(rawRich, sumOff + 21) == 2u);   // prerelease
+		assert(readU32(rawRich, sumOff + 25) == 1u);   // unavailable (steamchina default)
+		assert(static_cast<uint8_t>(rawRich[sumOff + 29]) == 1u); // inverse
+		assert(rawRich.substr(sumOff + 30, 3) == std::string("JP\0", 3));
+
+		// Find a second appid that maps to the exact same shard as 4001,
+		// insert a smaller id after 4001, and verify entries are sorted ascending.
+		uint32_t siblingSmaller = 0;
+		for (uint32_t cand = 1; cand < 4001; ++cand)
+		{
+			if (mur32Shard(cand) == mur32Shard(4001))
+			{
+				siblingSmaller = cand;
+				break;
+			}
+		}
+		assert(siblingSmaller != 0);
+		assert(AppInfoVdf::injectApp(
+			richDir, siblingSmaller, 5, sha1Of(first), first));
+		const std::string rawTwo = readAll(shardPathFor(richDir, 4001));
+		assert(readU32(rawTwo, 0x10) == 2u);
+		const uint32_t firstAppId = readU32(rawTwo, 44);
+		const uint32_t firstMetaSz = readU32(rawTwo, 44 + 12);
+		const uint32_t secondAppId = readU32(rawTwo, 44 + 16 + firstMetaSz);
+		assert(firstAppId == siblingSmaller);
+		assert(secondAppId == 4001u);
+
+		// Scoped live splice + CAS race abort on v42 shard leaves competing
+		// Steam writer and existing rollback snapshot untouched.
+		const std::string racedV42Dir = root + "/appcache/v42-raced";
+		std::filesystem::create_directories(racedV42Dir, ec);
+		assert(!ec);
+		assert(AppInfoVdf::injectApp(
+			racedV42Dir, 1001, 1, sha1Of(second), second));
+		const std::string racedShard = shardPathFor(racedV42Dir, 1001);
+		const std::string racedShardRollback = racedShard + ".slssteam-previous";
+		std::string rbErr;
+		assert(AtomicFile::write(racedShardRollback, "existing v42 rollback", rbErr));
+#ifdef APPINFO_VDF_TESTING
+		AppInfoVdf::setBeforeScopedPublishHook([&] {
+			std::string raceErr;
+			assert(AtomicFile::write(racedShard, "steam v42 writer", raceErr));
+		});
+#endif
+		assert(AppInfoVdf::injectCachedApps(
+			racedV42Dir, std::unordered_set<uint32_t>{1001}) == 0);
+		assert(readAll(racedShard) == "steam v42 writer");
+		assert(readAll(racedShardRollback) == "existing v42 rollback");
+		assert(!hasScopedValidationArtifact(racedV42Dir));
+
+		// Corrupt v42 shard recovery from `.slssteam-previous` rollback snapshot.
+		std::filesystem::copy_file(shard1001, shard1001 + ".slssteam-previous",
+		                           std::filesystem::copy_options::overwrite_existing);
+		{
+			std::ofstream out(shard1001, std::ios::binary | std::ios::trunc);
+			out.write("\x2a\x44\x56\x07", 4);
+			out << "corrupt v42 payload";
+		}
+		assert(AppInfoVdf::injectAllCached(fakeSteamSharded) == 2);
+		assert(readAll(shard1001) == raw1001);
+
+		// DLC metadata insert-only & upgrade-trap (#30) on v42 shards.
+		const std::string v42DlcDir = root + "/appcache/v42-dlc";
+		std::filesystem::create_directories(v42DlcDir, ec);
+		assert(!ec);
+		const std::string v42DlcMeta =
+			"\"appinfo\"\n{\n"
+			"\t\"appid\"\t\"4010\"\n"
+			"\t\"common\"\n\t{\n"
+			"\t\t\"name\"\t\"V42 DLC\"\n"
+			"\t\t\"type\"\t\"DLC\"\n"
+			"\t\t\"parent\"\t\"1001\"\n"
+			"\t}\n"
+			"}\n";
+		const std::string v42DlcFull =
+			"\"appinfo\"\n{\n"
+			"\t\"appid\"\t\"4010\"\n"
+			"\t\"common\"\n\t{\n"
+			"\t\t\"name\"\t\"V42 DLC\"\n"
+			"\t\t\"type\"\t\"DLC\"\n"
+			"\t\t\"parent\"\t\"1001\"\n"
+			"\t}\n"
+			"\t\"depots\"\n\t{\n"
+			"\t\t\"4011\"\n\t\t{\n"
+			"\t\t\t\"manifests\"\n\t\t\t{\n"
+			"\t\t\t\t\"public\"\n\t\t\t\t{\n"
+			"\t\t\t\t\t\"gid\"\t\"654321\"\n"
+			"\t\t\t\t}\n\t\t\t}\n\t\t}\n"
+			"\t}\n"
+			"}\n";
+		assert(AppInfoVdf::injectValidatedMetadataApps(
+			v42DlcDir, {{4010, 10, sha1Of(v42DlcMeta), v42DlcMeta}}) == 1);
+		assert(!AppInfoVdf::hasSplicedEntry(4010));
+		const std::string v42DlcShard = shardPathFor(v42DlcDir, 4010);
+		assert(readAll(v42DlcShard).find("654321") == std::string::npos);
+
+		MetadataGuardState v42Guard;
+		v42Guard.allow = true;
+		assert(AppInfoVdf::injectValidatedMetadataAppsGuarded(
+			v42DlcDir, {{4010, 11, sha1Of(v42DlcFull), v42DlcFull}},
+			&v42Guard, &metadataGuard) == 1);
+		const std::string upgradedV42 = readAll(v42DlcShard);
+		assert(upgradedV42.find("654321") != std::string::npos);
+		assert(AppInfoVdf::hasSplicedEntry(4010));
+		AppInfoVdf::commitLiveEntries({4010});
+		assert(AppInfoVdf::injectValidatedMetadataApps(
+			v42DlcDir, {{4010, 10, sha1Of(v42DlcMeta), v42DlcMeta}}) == 1);
+		assert(readAll(v42DlcShard) == upgradedV42);
+	}
 	return 0;
 }

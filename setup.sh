@@ -742,6 +742,9 @@ if [ "$GUARD_FAILS" -ge "$SLSM_GUARD_MAX_FAILS" ] || { [ "$guard_client_changed"
 		if [ -f "$_r/appcache/appinfo.vdf" ]; then
 			rm -f "$_r/appcache/appinfo.vdf" 2>/dev/null && guard_log "removed $_r/appcache/appinfo.vdf"
 		fi
+		if [ -d "$_r/appcache/appinfo" ]; then
+			rm -rf "$_r/appcache/appinfo" 2>/dev/null && guard_log "removed $_r/appcache/appinfo"
+		fi
 	done
 	guard_notify "slsteam-moon paused itself for this session because Steam kept failing to start. Steam is running normally - injection is retried the next time you reboot, or right away if you update the plugin from the LuaTools menu."
 	guard_log "recovery mode latched for this session; Steam will launch unhooked until the next session or a payload update"

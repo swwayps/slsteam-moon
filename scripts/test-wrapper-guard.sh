@@ -271,6 +271,8 @@ allinj=1; for i in 1 2 3 4 5; do [ "$(nth $i)" = "injected" ] || allinj=0; done
 reset_state
 # The safe-mode case above already latched once, which removed this fixture.
 printf 'spliced' > "$HOME_DIR/.steam/steam/appcache/appinfo.vdf"
+mkdir -p "$HOME_DIR/.steam/steam/appcache/appinfo"
+printf 'sharded' > "$HOME_DIR/.steam/steam/appcache/appinfo/appinfo_00.vdf"
 for i in 1 2 3 4; do
 	# Simulate: previous boot started ~30s ago and crashed ~12s in.
 	if [ -f "$GUARD_DIR/last_launch" ]; then
@@ -284,6 +286,7 @@ done
 [ "$(nth 4)" = "vanilla" ]  && ok "crash-loop boot 4 falls back to vanilla" || bad "boot 4: $(nth 4)"
 [ -f "$GUARD_DIR/safe_mode" ] && ok "latched after 3 startup crashes" || bad "did not latch after 3 crashes"
 [ ! -f "$HOME_DIR/.steam/steam/appcache/appinfo.vdf" ] && ok "appinfo.vdf cleaned on latch" || bad "appinfo.vdf not cleaned"
+[ ! -d "$HOME_DIR/.steam/steam/appcache/appinfo" ] && ok "appinfo/ sharded dir cleaned on latch" || bad "appinfo/ sharded dir not cleaned"
 
 # stays latched on a subsequent boot
 run_wrapper
