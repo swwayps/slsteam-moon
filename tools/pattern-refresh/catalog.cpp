@@ -1140,15 +1140,27 @@ PatternRefresh::RefreshResult PatternRefresh::refreshComponent(
 		{
 			if (partial.size() != 4)
 				return false;
-			const Selection selected = chooseCandidate(
+			const Selection githubSelected = chooseCandidate(
 				{partial[0], partial[1]},
+				ResponsePair{},
+				cache,
+				validator
+			);
+			if (githubSelected.source == Source::GitHub
+			    || githubSelected.source == Source::RevalidatedCache)
+				return true;
+			const Selection jsSelected = chooseCandidate(
+				ResponsePair{},
 				{partial[2], partial[3]},
 				cache,
 				validator
 			);
-			return selected.source == Source::GitHub
-			    || selected.source == Source::JsDelivr
-			    || selected.source == Source::RevalidatedCache;
+			if (!activeMetadata)
+				return jsSelected.source == Source::JsDelivr;
+			// A fast stale 304 (or identical-body 200) from jsDelivr must never
+			// cancel an in-flight GitHub request that may deliver a newer revision.
+			return jsSelected.source == Source::JsDelivr
+			    && jsSelected.catalog != activeBody;
 		}
 	);
 	if (responses.size() != 4)

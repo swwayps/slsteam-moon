@@ -50,10 +50,12 @@ namespace PatternCatalog
 	{
 	public:
 		Catalog(std::string component, std::uint64_t revision,
-		        std::vector<Locator> locators);
+		        std::vector<Locator> locators,
+		        std::string source = "deterministic");
 
 		std::string_view component() const noexcept { return component_; }
 		std::uint64_t revision() const noexcept { return revision_; }
+		std::string_view source() const noexcept { return source_; }
 		std::span<const Locator> locators() const noexcept { return locators_; }
 
 		const Locator* entry(std::string_view symbol) const noexcept;
@@ -63,6 +65,7 @@ namespace PatternCatalog
 		std::string component_;
 		std::uint64_t revision_;
 		std::vector<Locator> locators_;
+		std::string source_;
 	};
 
 	std::optional<Catalog> parseCanonical(

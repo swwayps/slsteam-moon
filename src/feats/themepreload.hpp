@@ -148,7 +148,20 @@ namespace ThemePreload
 		if (!error.empty()) return {"", error};
 
 		const auto firstScript = body.find("<script");
-		const auto librarySrc = body.find("src=\"/library.js\"");
+		auto findLibrarySrc = [&](const std::string& s) -> std::size_t {
+			constexpr const char kPrefix[] = "src=\"/library.js";
+			constexpr std::size_t kPrefixLen = sizeof(kPrefix) - 1;
+			std::size_t pos = 0;
+			while ((pos = s.find(kPrefix, pos)) != std::string::npos)
+			{
+				const std::size_t after = pos + kPrefixLen;
+				if (after < s.size() && (s[after] == '"' || s[after] == '?'))
+					return pos;
+				pos = after;
+			}
+			return std::string::npos;
+		};
+		const auto librarySrc = findLibrarySrc(body);
 		if (firstScript == std::string::npos || librarySrc == std::string::npos)
 			return {"", "SteamUI index anchors were not recognized"};
 		const auto libraryOpen = body.rfind("<script", librarySrc);
@@ -552,10 +565,23 @@ namespace ThemePreload
 			}
 
 			constexpr const char kScriptOpen[] = "<script";
-			constexpr const char kLibrarySrc[] = "src=\"/library.js\"";
+			constexpr const char kLibraryPrefix[] = "src=\"/library.js";
+			constexpr std::size_t kLibraryPrefixLen = sizeof(kLibraryPrefix) - 1;
 			constexpr const char kScriptClose[] = "</script>";
 			const std::size_t firstScript = findBytes(cleanBuf, cleanLen, kScriptOpen, sizeof(kScriptOpen) - 1, 0);
-			const std::size_t librarySrc = findBytes(cleanBuf, cleanLen, kLibrarySrc, sizeof(kLibrarySrc) - 1, 0);
+			std::size_t librarySrc = kNpos;
+			for (std::size_t searchPos = 0; ;)
+			{
+				const std::size_t hit = findBytes(cleanBuf, cleanLen, kLibraryPrefix, kLibraryPrefixLen, searchPos);
+				if (hit == kNpos) break;
+				const std::size_t after = hit + kLibraryPrefixLen;
+				if (after < cleanLen && (cleanBuf[after] == '"' || cleanBuf[after] == '?'))
+				{
+					librarySrc = hit;
+					break;
+				}
+				searchPos = after;
+			}
 			if (firstScript == kNpos || librarySrc == kNpos)
 				return false;
 			const std::size_t libraryOpen = rfindBytes(cleanBuf, librarySrc, kScriptOpen, sizeof(kScriptOpen) - 1);

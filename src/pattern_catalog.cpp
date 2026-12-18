@@ -214,11 +214,13 @@ namespace
 PatternCatalog::Catalog::Catalog(
 	std::string component,
 	std::uint64_t revision,
-	std::vector<Locator> locators
+	std::vector<Locator> locators,
+	std::string source
 )
 	: component_(std::move(component)),
 	  revision_(revision),
-	  locators_(std::move(locators))
+	  locators_(std::move(locators)),
+	  source_(std::move(source))
 {
 }
 
@@ -378,5 +380,5 @@ std::optional<PatternCatalog::Catalog> PatternCatalog::parseCanonical(
 	}
 	if (locators.empty())
 		return reject("metadata has no locators");
-	return Catalog(*component, *revision, std::move(locators));
+	return Catalog(*component, *revision, std::move(locators), *source);
 }

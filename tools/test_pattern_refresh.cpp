@@ -719,6 +719,69 @@ int main()
 		       "ETag state is restricted to mode 0600");
 	}
 
+	// Regression: when revision 1 is already cached and jsDelivr answers a fast
+	// stale 304 before GitHub returns revision 2, refreshComponent must NOT let
+	// jsDelivr's 304 cancel the in-flight GitHub request.
+	{
+		TempDirectory temporary;
+		const std::string rev1 = canonicalToml(1);
+		const auto sig1 = sign(signing.key.get(), rev1);
+		const std::string sig1Body(
+			reinterpret_cast<const char*>(sig1.data()), sig1.size()
+		);
+		const std::string rev2 = canonicalToml(2);
+		const auto sig2 = sign(signing.key.get(), rev2);
+		const std::string sig2Body(
+			reinterpret_cast<const char*>(sig2.data()), sig2.size()
+		);
+		const std::string sha(64, 'a');
+		const std::string catalogPath = "/linux64/steamclient/" + sha + ".toml";
+		const std::string signaturePath = catalogPath + ".sig";
+		HttpServer seedServer(
+			{
+				{"/github" + catalogPath, {404, {}, {}}},
+				{"/github" + signaturePath, {404, {}, {}}},
+				{"/cdn" + catalogPath, {200, rev1, "\"cdn-rev1\""}},
+				{"/cdn" + signaturePath, {200, sig1Body, "\"cdn-sig1\""}},
+			}
+		);
+		const MirrorBases seedMirrors
+		{
+			seedServer.base("/github/"),
+			seedServer.base("/cdn/"),
+			true,
+		};
+		std::string error;
+		const auto seeded = refreshComponent(
+			temporary.path / "patterns", exactModule(), signing.publicKey,
+			RefreshMode::Remote, seedMirrors, &error
+		);
+		expect(seeded.active && seeded.revision == 1,
+		       "stale-cdn regression fixture starts at revision 1");
+
+		HttpServer upgradeServer(
+			{
+				{"/github" + catalogPath, {200, rev2, "\"gh-rev2\"", 150}},
+				{"/github" + signaturePath, {200, sig2Body, "\"gh-sig2\"", 150}},
+				{"/cdn" + catalogPath, {200, rev1, "\"cdn-rev1\"", 0}},
+				{"/cdn" + signaturePath, {200, sig1Body, "\"cdn-sig1\"", 0}},
+			}
+		);
+		const MirrorBases upgradeMirrors
+		{
+			upgradeServer.base("/github/"),
+			upgradeServer.base("/cdn/"),
+			true,
+		};
+		const auto upgraded = refreshComponent(
+			temporary.path / "patterns", exactModule(), signing.publicKey,
+			RefreshMode::Remote, upgradeMirrors, &error
+		);
+		expect(upgraded.active && upgraded.changed
+		       && upgraded.source == Source::GitHub && upgraded.revision == 2,
+		       "fast stale jsDelivr 304 does not cancel GitHub revision 2 upgrade");
+	}
+
 	{
 		TempDirectory temporary;
 		const auto patternRoot = temporary.path / "patterns";

@@ -41,6 +41,23 @@ int main()
 	CHECK(cleanErr.empty() && clean == vanilla, "cleanup restores the exact vanilla index");
 	auto [bad, badErr] = ThemePreload::patchHtml("<html><script src=\"/other.js\"></script></html>");
 	CHECK(!badErr.empty() && bad.empty(), "unknown layouts fail closed");
+	auto [badSuffix, badSuffixErr] = ThemePreload::patchHtml("<html><script src=\"/library.js.bak\"></script></html>");
+	CHECK(!badSuffixErr.empty() && badSuffix.empty(), "lookalike library.js suffix fails closed");
+
+	// Dec 2026+ SteamUI uses ES module script tags with contenthash query strings.
+	const std::string hashed =
+		"<!doctype html><head><script>globalThis.CLSTAMP=\"11347972\";</script>"
+		"<link rel=\"modulepreload\" href=\"/chunk~abc.js?contenthash=123\">"
+		"<script type=\"module\" src=\"/library.js?contenthash=U-QAYmgs\"></script></head><body></body>";
+	auto [patchedHashed, errHashed] = ThemePreload::patchHtml(hashed);
+	CHECK(errHashed.empty(), "contenthash module library.js anchor is accepted");
+	CHECK(patchedHashed.find(ThemePreload::kGuardStart) < patchedHashed.find("CLSTAMP"),
+	      "guard precedes first inline script on contenthash layout");
+	CHECK(patchedHashed.find("/library.js?contenthash=U-QAYmgs") < patchedHashed.find(ThemePreload::kRuntimeStart),
+	      "compiled runtime is deferred after contenthash library.js");
+	auto [cleanHashed, cleanHashedErr] = ThemePreload::cleanHtml(patchedHashed);
+	CHECK(cleanHashedErr.empty() && cleanHashed == hashed,
+	      "cleanup restores exact contenthash vanilla index");
 
 	const auto root = std::filesystem::path("/tmp") /
 		("lumen-native-theme-preload-" + std::to_string(getpid()));
@@ -90,6 +107,11 @@ int main()
 	CHECK(ThemePreload::publishPrepared(prepared, scratch) &&
 	      read(uiPrepared / "index.html") == patched,
 	      "publishPrepared is idempotent across webhelper restarts");
+
+	write(uiPrepared / "index.html", hashed);
+	CHECK(ThemePreload::publishPrepared(prepared, scratch) &&
+	      read(uiPrepared / "index.html") == patchedHashed,
+	      "publishPrepared handles contenthash library.js identically to patchHtml");
 
 	// Exec boundary matcher for steamrt64 webhelper invocations.
 	char argSh[] = "/bin/sh";

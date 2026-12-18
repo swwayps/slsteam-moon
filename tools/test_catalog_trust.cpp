@@ -60,7 +60,11 @@ const char* followModeName(MemHlp::SigFollowMode mode)
 
 // A catalog for this binary in which every steamclient locator, matched or
 // targeted, points at `anchor`.
-std::string catalogFor(const std::string& path, std::uint64_t rva)
+std::string catalogFor(const std::string& path, std::uint64_t rva,
+                       const char* source = "deterministic",
+                       const char* resolver = "signature",
+                       bool includeMatchRva = true,
+                       std::uint64_t revision = 1)
 {
 	const auto size = std::filesystem::file_size(path);
 	std::string body = "schema = 1\nplatform = \"linux64\"\ncomponent = \"steamclient\"\n"
@@ -69,17 +73,20 @@ std::string catalogFor(const std::string& path, std::uint64_t rva)
 	                   std::to_string(size) + "\ngnu_build_id = \"" +
 	                   Utils::getBuildId(path.c_str()) + "\"\nsteam_version = 1\n"
 	                   "consumer_commit = \"" + std::string(40, 'a') + "\"\n"
-	                   "minimum_consumer_schema = 1\nrevision = 1\nsource = \"deterministic\"\n";
+	                   "minimum_consumer_schema = 1\nrevision = " +
+	                   std::to_string(revision) + "\nsource = \"" + source + "\"\n";
 	for (const Pattern_t* pattern : Patterns::patterns())
 	{
 		// Unported locators carry no signature, so a refresh never lists them.
 		if (pattern->module == &g_modSteamUI || pattern->pattern.empty()) continue;
 		body += "\n[[locators]]\nsymbol = \"" + pattern->symbol + "\"\nname = \"" +
-		        pattern->name + "\"\ntarget_rva = " + std::to_string(rva) +
-		        "\nmatch_rva = " + std::to_string(rva) + "\nsignature = \"" +
-		        pattern->pattern + "\"\nfollow_mode = \"" + followModeName(pattern->followMode) +
-		        "\"\nresolver = \"signature\"\nrequired = " +
-		        (pattern->optional ? "false" : "true") + "\nmatch_count = 1\ntarget_count = 1\n";
+		        pattern->name + "\"\ntarget_rva = " + std::to_string(rva) + "\n";
+		if (includeMatchRva)
+			body += "match_rva = " + std::to_string(rva) + "\n";
+		body += "signature = \"" + pattern->pattern + "\"\nfollow_mode = \"" +
+		        followModeName(pattern->followMode) + "\"\nresolver = \"" + resolver +
+		        "\"\nrequired = " + (pattern->optional ? "false" : "true") +
+		        "\nmatch_count = 1\ntarget_count = 1\n";
 	}
 	return body;
 }
@@ -134,6 +141,31 @@ int main()
 		++rejected;
 	CHECK(rejected == 1, "the first rejected entry drops the rest of the catalog");
 	CHECK(anchor(1) == 4, "the stand-in code still runs");
+
+	// A model-validated catalog delivers target_rva without match_rva because
+	// the compiled signature drifted on a newer Steam build; executable targets
+	// are accepted, while deterministic catalogs cannot smuggle matchless entries.
+	const auto catalogPath = dir / (Utils::getFileSHA256(self.c_str()) + ".toml");
+	std::ofstream(catalogPath, std::ios::binary | std::ios::trunc)
+		<< catalogFor(self, rva, "deterministic", "model-validated", false, 2);
+	(void)Patterns::init();
+	bool usedFromDeterministic = false;
+	for (const Pattern_t* pattern : Patterns::patterns())
+		usedFromDeterministic = usedFromDeterministic || pattern->address == named;
+	CHECK(!usedFromDeterministic,
+	      "deterministic catalog cannot use matchless model-validated entries");
+
+	std::ofstream(catalogPath, std::ios::binary | std::ios::trunc)
+		<< catalogFor(self, rva, "model-validated", "model-validated", false, 3);
+	(void)Patterns::init();
+	bool usedFromModel = false;
+	for (const Pattern_t* pattern : Patterns::patterns())
+		usedFromModel = usedFromModel || pattern->address == named;
+	CHECK(usedFromModel,
+	      "model-validated catalog accepts executable target_rva without match_rva");
+	const auto localCacheDir = dir.parent_path() / "local" / "steamclient";
+	CHECK(!std::filesystem::exists(localCacheDir) || std::filesystem::is_empty(localCacheDir),
+	      "matchless model-validated pass does not write a partial local cache that shadows it");
 
 	if (g_failures == 0) std::printf("\nall catalog trust checks passed\n");
 	else std::printf("\n%d catalog trust check(s) FAILED\n", g_failures);

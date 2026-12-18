@@ -304,10 +304,35 @@ namespace
 		const lm_module_t& module = pattern.module ? *pattern.module : g_modSteamClient;
 		lm_address_t match = LM_ADDRESS_BAD;
 		lm_address_t candidate = LM_ADDRESS_BAD;
-		const char* reason = entry->matchRva
-			? verifyCachedTarget(pattern, module, code, *entry->matchRva,
-			                     entry->targetRva, match, candidate)
-			: "it names no match RVA";
+		const char* reason = nullptr;
+		if (!entry->matchRva
+		    && entry->resolver == "model-validated"
+		    && catalog->source() == "model-validated")
+		{
+			if (entry->targetRva >= module.size
+			    || entry->targetRva > static_cast<std::uint64_t>(LM_ADDRESS_BAD - module.base))
+			{
+				reason = "target RVA is outside the module";
+			}
+			else
+			{
+				const lm_address_t target = module.base
+					+ static_cast<lm_address_t>(entry->targetRva);
+				if (target < module.base || target >= module.end || code.find(target) == nullptr)
+					reason = "target RVA is not executable";
+				else
+					candidate = target;
+			}
+		}
+		else if (entry->matchRva)
+		{
+			reason = verifyCachedTarget(pattern, module, code, *entry->matchRva,
+			                            entry->targetRva, match, candidate);
+		}
+		else
+		{
+			reason = "it names no match RVA";
+		}
 		if (reason != nullptr)
 		{
 			// The rest of this catalog is not trusted either. The embedded
@@ -492,6 +517,8 @@ namespace
 		{
 			if ((pattern->module == &g_modSteamUI) != steamUi)
 				continue;
+			if (pattern->address != LM_ADDRESS_BAD && pattern->matchAddress == LM_ADDRESS_BAD)
+				return std::nullopt;
 			if (pattern->address == LM_ADDRESS_BAD || pattern->matchAddress == LM_ADDRESS_BAD)
 			{
 				if (!pattern->optional)
