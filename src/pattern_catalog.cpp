@@ -253,9 +253,7 @@ bool PatternCatalog::Catalog::validatePolicy(
 		{
 			return item.symbol == locator.symbol;
 		});
-		if (found == compiled.end() || found->required != locator.required ||
-			found->signature != locator.signature ||
-			found->followMode != locator.followMode)
+		if (found == compiled.end() || found->required != locator.required)
 			return false;
 	}
 	for (const auto& item : compiled)

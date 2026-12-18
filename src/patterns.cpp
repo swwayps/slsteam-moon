@@ -292,22 +292,23 @@ namespace
 			             pattern.name.c_str());
 			return std::nullopt;
 		}
-		if (entry->signature != pattern.pattern ||
-			entry->followMode != followModeName(pattern.followMode))
-		{
-			g_pLog->warn(
-				"Pattern catalog resolver mismatch for '%s'; using embedded resolver\n",
-				pattern.name.c_str());
-			return std::nullopt;
-		}
+		const bool resolverMatches =
+			entry->signature == pattern.pattern &&
+			entry->followMode == followModeName(pattern.followMode);
 
 		const lm_module_t& module = pattern.module ? *pattern.module : g_modSteamClient;
 		lm_address_t match = LM_ADDRESS_BAD;
 		lm_address_t candidate = LM_ADDRESS_BAD;
 		const char* reason = nullptr;
-		if (!entry->matchRva
-		    && entry->resolver == "model-validated"
-		    && catalog->source() == "model-validated")
+		if (resolverMatches && entry->matchRva)
+		{
+			reason = verifyCachedTarget(pattern, module, code, *entry->matchRva,
+			                            entry->targetRva, match, candidate);
+		}
+		else if (!resolverMatches
+		    || (!entry->matchRva
+		        && entry->resolver == "model-validated"
+		        && catalog->source() == "model-validated"))
 		{
 			if (entry->targetRva >= module.size
 			    || entry->targetRva > static_cast<std::uint64_t>(LM_ADDRESS_BAD - module.base))
@@ -323,11 +324,6 @@ namespace
 				else
 					candidate = target;
 			}
-		}
-		else if (entry->matchRva)
-		{
-			reason = verifyCachedTarget(pattern, module, code, *entry->matchRva,
-			                            entry->targetRva, match, candidate);
 		}
 		else
 		{
@@ -857,8 +853,8 @@ namespace Patterns
 		Pattern_t MarkAppChange
 		{
 			"CUpdateManager::MarkAppChange",
-			"41 57 41 89 F7 41 56 41 55 41 54 55 48 89 FD 53 48 83 EC 28 48 8B 05 ? ? ? ? 64 48 8B 1C 25 28 00 00 00 48 89 5C 24 18 89 D3 8B 10 85 DB 0F 94 C0 85 F6 0F 94 C1",
-			SigFollowMode::None,
+			"E8 ? ? ? ? 8B 44 24 64 48 83 C3 01 39 D8 0F 8E ? ? ? ? 48 8B 54 24 70 48 89 DD 48 C1 E5 07",
+			SigFollowMode::Relative,
 			&g_modSteamUI,
 			"Patterns::SteamUI::MarkAppChange"
 		};
@@ -871,7 +867,7 @@ namespace Patterns
 		Pattern_t OwnershipFlagsReference
 		{
 			"CSteamApp::OwnershipFlagsReference",
-			"41 8B ? 1C 48 8B BD ? ? ? ? 48 8D 35 ? ? ? ? E8",
+			"41 8B 56 1C 48 ? ? ? ? ? FF ? ? ? ? ? ? ? ? ? ? ? ? ?",
 			SigFollowMode::None,
 			&g_modSteamUI,
 			"Patterns::SteamUI::OwnershipFlagsReference"
@@ -921,9 +917,8 @@ namespace Patterns
 		Pattern_t CheckAppOwnership
 		{
 			"CUser::CheckAppOwnership",
-			"48 89 E8 31 ED",
-			SigFollowMode::PrologueUpwards,
-			std::vector<int16_t> { 0xD6, 0x89, 0x49, 0x56, 0x41, 0x57, 0x41 }
+			"E8 ? ? ? ? 84 C0 74 ? 80 7C 24 54 00 74 ? 83 7C 24 34 04 0F 84 ? ? ? ? 4D 85 E4",
+			SigFollowMode::Relative
 		};
 		Pattern_t GetSubscribedApps
 		{
@@ -935,7 +930,7 @@ namespace Patterns
 		Pattern_t PostCallback
 		{
 			"CUser::PostCallback",
-			"E8 ? ? ? ? 4D 8B AE",
+			"E8 ? ? ? ? 4D 8B AE ? ? ? ? 48 8B 44 24 48 48 8D 3D",
 			SigFollowMode::Relative,
 			nullptr,
 			"Patterns::CUser::PostCallback"
@@ -950,9 +945,8 @@ namespace Patterns
 		Pattern_t SpawnGameId
 		{
 			"CUser::SpawnGameId",
-			"31 C0 41 80 78",
-			SigFollowMode::PrologueUpwards,
-			std::vector<int16_t> { 0xE5, 0x89, 0x48, 0x55 }
+			"55 48 89 E5 41 57 41 56 49 89 F6 41 55 41 54 53 4C 89 C3 48 81 EC E8 10 00 00 48 8B 45 30 48 89 BD 38 EF FF FF 48 89 95 30 EF FF FF",
+			SigFollowMode::None
 		};
 		Pattern_t UpdateAppOwnershipTicket
 		{
@@ -990,7 +984,7 @@ namespace Patterns
 		Pattern_t NotifyLicensesUpdated
 		{
 			"CUser::NotifyLicensesUpdated",
-			"41 57 41 56 41 55 41 54 55 53 48 81 EC ? ? 00 00 44 8B 8F ? ? 00 00 48 89 7C 24 28 64 48 8B 04 25 28 00 00 00 48 89 84 24 ? ? 00 00 31 C0 45 85 C9 0F 8E",
+			"41 57 41 56 41 55 41 54 55 53 48 81 EC ? ? 00 00 ? 8B ? ? ? 00 00 48 89 7C 24 ? 64 48 8B 04 25 28 00 00 00 48 89 84 24 ? ? 00 00 31 C0 45 85 ? 0F 8E",
 			SigFollowMode::None
 		};
 	}
@@ -1027,13 +1021,13 @@ namespace Patterns
 		Pattern_t SkipFlagReference
 		{
 			"CAppInfoCache::SkipFlagReference",
-			"0F B6 40 ? 48 83 C3 01 20 44 24 ? 39 5D ?",
+			"80 78 ? 00 75 ? 8B 44 24 ? 83 44 24 ? 01 83 F8 FF 75 ? E9",
 			SigFollowMode::None
 		};
 		Pattern_t ShaReference
 		{
 			"CAppInfoCache::ShaReference",
-			"48 39 70 ? 75 ? 48 8B 7A 08 48 39 78 ? 75 ? 8B 7A 10 39 78 ?",
+			"48 39 70 ? 75 ? 48 8B 7A 08 48 39 78 ? 75 ? 8B ? 10 39 ? ?",
 			SigFollowMode::None
 		};
 	}
@@ -1043,9 +1037,8 @@ namespace Patterns
 		Pattern_t BuildDepotDependency
 		{
 			"CUserAppManager::BuildDepotDependency",
-			"4D 85 FF 88 44 24",
-			SigFollowMode::PrologueUpwards,
-			std::vector<int16_t> { 0xCF, 0x89, 0x4D, 0x57, 0x41 }
+			"E8 ? ? ? ? 84 C0 5A 41 89 C7 59 4C 8B 65 90 4C 8B 45 B0 44 8B 4D BC 44 8B 6D 9C 74 ? 48 63 55",
+			SigFollowMode::Relative
 		};
 	}
 

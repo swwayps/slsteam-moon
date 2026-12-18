@@ -170,14 +170,14 @@ int main()
 		{
 			{"Patterns::Root", true, "55 8B EC", "None"},
 		};
-		expect(!parsed->validatePolicy(signatureMismatch),
-		       "signature mismatch falls back to the embedded resolver");
+		expect(parsed->validatePolicy(signatureMismatch),
+		       "signed catalog remains valid when compiled signature evolves");
 		const PatternCatalog::CompiledLocator followMismatch[] =
 		{
 			{"Patterns::Root", true, "55 89 E5", "Relative"},
 		};
-		expect(!parsed->validatePolicy(followMismatch),
-		       "follow-mode mismatch falls back to the embedded resolver");
+		expect(parsed->validatePolicy(followMismatch),
+		       "signed catalog remains valid when compiled follow-mode evolves");
 		const PatternCatalog::CompiledLocator optionalAbsent[] =
 		{
 			{"Patterns::Root", true, "55 89 E5", "None"},

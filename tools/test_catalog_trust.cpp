@@ -64,7 +64,8 @@ std::string catalogFor(const std::string& path, std::uint64_t rva,
                        const char* source = "deterministic",
                        const char* resolver = "signature",
                        bool includeMatchRva = true,
-                       std::uint64_t revision = 1)
+                       std::uint64_t revision = 1,
+                       const char* overrideSignature = nullptr)
 {
 	const auto size = std::filesystem::file_size(path);
 	std::string body = "schema = 1\nplatform = \"linux64\"\ncomponent = \"steamclient\"\n"
@@ -79,11 +80,12 @@ std::string catalogFor(const std::string& path, std::uint64_t rva,
 	{
 		// Unported locators carry no signature, so a refresh never lists them.
 		if (pattern->module == &g_modSteamUI || pattern->pattern.empty()) continue;
+		const std::string sig = overrideSignature ? overrideSignature : pattern->pattern;
 		body += "\n[[locators]]\nsymbol = \"" + pattern->symbol + "\"\nname = \"" +
 		        pattern->name + "\"\ntarget_rva = " + std::to_string(rva) + "\n";
 		if (includeMatchRva)
 			body += "match_rva = " + std::to_string(rva) + "\n";
-		body += "signature = \"" + pattern->pattern + "\"\nfollow_mode = \"" +
+		body += "signature = \"" + sig + "\"\nfollow_mode = \"" +
 		        followModeName(pattern->followMode) + "\"\nresolver = \"" + resolver +
 		        "\"\nrequired = " + (pattern->optional ? "false" : "true") +
 		        "\nmatch_count = 1\ntarget_count = 1\n";
@@ -166,6 +168,19 @@ int main()
 	const auto localCacheDir = dir.parent_path() / "local" / "steamclient";
 	CHECK(!std::filesystem::exists(localCacheDir) || std::filesystem::is_empty(localCacheDir),
 	      "matchless model-validated pass does not write a partial local cache that shadows it");
+
+	// A signed catalog published against an older compiled signature literal
+	// still resolves executable targets cleanly after patterns.cpp evolves.
+	std::ofstream(catalogPath, std::ios::binary | std::ios::trunc)
+		<< catalogFor(self, rva, "deterministic", "signature", true, 4, "90 90 90");
+	(void)Patterns::init();
+	bool usedFromEvolved = false;
+	for (const Pattern_t* pattern : Patterns::patterns())
+		usedFromEvolved = usedFromEvolved || pattern->address == named;
+	CHECK(usedFromEvolved,
+	      "signed catalog with older signature literal still resolves executable target_rva");
+	CHECK(!std::filesystem::exists(localCacheDir) || std::filesystem::is_empty(localCacheDir),
+	      "evolved-signature catalog pass does not write a mismatched local cache");
 
 	if (g_failures == 0) std::printf("\nall catalog trust checks passed\n");
 	else std::printf("\n%d catalog trust check(s) FAILED\n", g_failures);
