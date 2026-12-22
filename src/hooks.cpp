@@ -1188,6 +1188,11 @@ static uint32_t hkClientUser_GetAppOwnershipTicketExtendedData(
 	// buffer, avoiding protobuf arena string mutation entirely.
 	if (ret == 0 && g_config.isAddedAppId(appId))
 	{
+		const auto bytes = [](const std::string& value)
+		{
+			return std::span<const uint8_t>(
+				reinterpret_cast<const uint8_t*>(value.data()), value.size());
+		};
 		const auto explicitTicket = Ticket::getCachedTicket(appId);
 		auto localSource = getClientLocalOwnershipTicket(pClientUser);
 		const bool localSourceFromClient = !localSource.empty();
@@ -1196,18 +1201,21 @@ static uint32_t hkClientUser_GetAppOwnershipTicketExtendedData(
 			for (const uint32_t sourceAppId : AppTicket::kLocalSourceAppIds)
 			{
 				const auto cachedSource = Ticket::getCachedTicket(sourceAppId);
-				if (!cachedSource.ticket.empty())
+				if (cachedSource.ticket.empty())
 				{
-					localSource.assign(cachedSource.ticket.begin(), cachedSource.ticket.end());
-					break;
+					continue;
 				}
+				if (!AppTicket::isLocalSourceTicket(bytes(cachedSource.ticket)))
+				{
+					g_pLog->debugOnce(
+						"AppTicket: cached local source unusable for appid=%u size=%zu\n",
+						sourceAppId, cachedSource.ticket.size());
+					continue;
+				}
+				localSource.assign(cachedSource.ticket.begin(), cachedSource.ticket.end());
+				break;
 			}
 		}
-		const auto bytes = [](const std::string& value)
-		{
-			return std::span<const uint8_t>(
-				reinterpret_cast<const uint8_t*>(value.data()), value.size());
-		};
 
 		const auto prepared = AppTicket::prepareOwnershipTicket(
 			bytes(explicitTicket.ticket),

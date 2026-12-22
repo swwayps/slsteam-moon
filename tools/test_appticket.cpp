@@ -87,7 +87,30 @@ int main()
 		CHECK(!AppTicket::deriveLocalOwnershipTicket(signedTicket(7, 0x10), 0),
 		      "derive: rejects a zero target AppID");
 		CHECK(!AppTicket::deriveLocalOwnershipTicket(signedTicket(2050650, 0x10), 1817230),
-		      "derive: rejects a source ticket that does not belong to AppID 7");
+		      "derive: rejects a source ticket outside the allowed local source list");
+	}
+
+	// Verify all allowed local source AppIDs (7, 0, 228980) are accepted and
+	// derive valid ownership tickets with the requested target AppID.
+	{
+		for (const uint32_t candidate : AppTicket::kLocalSourceAppIds)
+		{
+			const auto source = signedTicket(candidate, 0x55);
+			CHECK(AppTicket::isLocalSourceTicket(source),
+			      "source: accepts configured local source candidate");
+			const auto derived = AppTicket::deriveLocalOwnershipTicket(source, 814380);
+			CHECK(derived.source == AppTicket::Source::LocalDerived
+			      && derived.data.size() == source.size() + sizeof(uint32_t)
+			      && derived.totalSize == source.size(),
+			      "derive: produces valid ticket from local source candidate");
+			uint32_t embeddedAppId = 0;
+			std::memcpy(&embeddedAppId, derived.data.data() + derived.appIdOffset,
+			            sizeof(embeddedAppId));
+			CHECK(embeddedAppId == 814380,
+			      "derive: embeds target AppID when deriving from candidate");
+		}
+		CHECK(!AppTicket::isLocalSourceTicket(signedTicket(2050650, 0x55)),
+		      "source: rejects arbitrary non-candidate AppID");
 	}
 
 	// Mutation caught: silently replacing an explicit signed ticket with the
