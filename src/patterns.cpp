@@ -4,6 +4,7 @@
 #include "memhlp.hpp"
 #include "pattern_catalog.hpp"
 #include "pattern_cache.hpp"
+#include "pattern_refresh_ondemand.hpp"
 #include "runtime_attestation.hpp"
 #include "config.hpp"
 #include "utils.hpp"
@@ -479,6 +480,60 @@ namespace
 			g_steamClientCatalog = loadCatalog("steamclient", "steamclient.so", g_modSteamClient);
 		if (!g_steamUiLocal.catalog)
 			g_steamUiCatalog = loadCatalog("steamui", "steamui.so", g_modSteamUI);
+
+		// First boot after a Steam self-update (exit 42) bypasses our outer
+		// launcher wrapper, so the new steamclient.so/steamui.so may miss the
+		// on-disk catalog cache.  Run pattern-refresh synchronously at most once
+		// with a bounded deadline, then retry whichever component(s) missed.
+		const PatternRefreshOnDemand::MissState missState {
+			g_modSteamClient.path[0] != '\0',
+			g_steamClientLocal.catalog.has_value() || g_steamClientCatalog.has_value(),
+			g_modSteamUI.path[0] != '\0',
+			g_steamUiLocal.catalog.has_value() || g_steamUiCatalog.has_value(),
+		};
+		if (PatternRefreshOnDemand::needsRefresh(missState))
+		{
+			PatternRefreshOnDemand::Options refreshOptions;
+			refreshOptions.steamModulePath = g_modSteamClient.path;
+			refreshOptions.fallbackModulePath = g_modSteamUI.path;
+			const auto refreshResult = PatternRefreshOnDemand::refreshIfMissed(
+				missState,
+				refreshOptions,
+				[](bool clientMissed, bool uiMissed)
+				{
+					if (clientMissed)
+						g_steamClientCatalog = loadCatalog("steamclient", "steamclient.so", g_modSteamClient);
+					if (uiMissed)
+						g_steamUiCatalog = loadCatalog("steamui", "steamui.so", g_modSteamUI);
+				}
+			);
+			switch (refreshResult.status)
+			{
+				case PatternRefreshOnDemand::Status::Exited:
+					g_pLog->info("Pattern catalog: cache miss; pattern-refresh exited with code %d\n",
+					             refreshResult.exitCode);
+					break;
+				case PatternRefreshOnDemand::Status::Reaped:
+					g_pLog->info("Pattern catalog: cache miss; pattern-refresh completed\n");
+					break;
+				case PatternRefreshOnDemand::Status::TimedOut:
+					g_pLog->warn("Pattern catalog: cache miss; pattern-refresh timed out after %lld ms\n",
+					             static_cast<long long>(refreshOptions.timeout.count()));
+					break;
+				case PatternRefreshOnDemand::Status::Signaled:
+					g_pLog->warn("Pattern catalog: cache miss; pattern-refresh terminated by signal %d\n",
+					             refreshResult.termSignal);
+					break;
+				case PatternRefreshOnDemand::Status::SpawnFailed:
+					g_pLog->warn("Pattern catalog: cache miss; failed to launch pattern-refresh (%s)\n",
+					             refreshResult.reason.c_str());
+					break;
+				case PatternRefreshOnDemand::Status::Skipped:
+					LOG_DEBUG("Pattern catalog: on-demand refresh skipped (%s)\n",
+					          refreshResult.reason.c_str());
+					break;
+			}
+		}
 
 		if (g_steamClientCatalog && !g_steamClientCatalog->validatePolicy(clientPolicy))
 		{

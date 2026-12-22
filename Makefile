@@ -67,7 +67,7 @@ endif
 .PHONY: test-manifestdonor test-manifestdonor-runtime test-manifestfetch
 .PHONY: test-reconcilepin-scan test-hostexec
 .PHONY: test-depotkey-recv-policy
-.PHONY: test-audit-preinit
+.PHONY: test-audit-preinit test-pattern-ondemand
 .PHONY: test-curl-sink test-pin-lookup test-provision-mirror test-pics-answer test-private-apps test-config-settings test-config-tolerance test-config-watch test-config-create test-plugin-config test-curl-child test-legacy-cdkey test-utils-number test-launch-options
 
 test-manifestdonor:
@@ -479,6 +479,12 @@ test-pattern-refresh:
 		src/pattern_catalog.cpp -lcurl -lcrypto -lpthread \
 		-o /tmp/test_pattern_refresh
 	/tmp/test_pattern_refresh
+
+test-pattern-ondemand:
+	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -Werror -I src \
+		tools/test_pattern_ondemand.cpp -ldl \
+		-o /tmp/test_pattern_ondemand
+	/tmp/test_pattern_ondemand
 
 test-audit-symbols:
 	$(CXX) -std=c++20 -Wall -Wextra -Wpedantic -I src \
