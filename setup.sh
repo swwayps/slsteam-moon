@@ -861,11 +861,13 @@ LUMEN_DIR="$HOME/.local/share/Lumen"
 LUMEN_THEME_DEV=0
 unset LUMEN_THEME_PRELOAD_ACTIVE LUMEN_THEME_STAGING_DIR LUMEN_STEAMUI_DIR
 if [ -x "$LUMEN_DIR/lumen" ]; then
+	_lumen_log="/dev/null"
+	[ -w "$LUMEN_DIR" ] && _lumen_log="$LUMEN_DIR/lumen-stderr.log"
 	_lumen_preflight_rc=0
 	env -u LD_AUDIT -u LD_PRELOAD -u LD_LIBRARY_PATH \
 	    LUMEN_THEME_PRELOAD_ONLY=1 \
 	    LUMEN_LUA_DIR="$LUMEN_DIR/lua" \
-	    "$LUMEN_DIR/lumen" >/dev/null 2>&1 </dev/null || _lumen_preflight_rc=$?
+	    "$LUMEN_DIR/lumen" >/dev/null 2>> "$_lumen_log" </dev/null || _lumen_preflight_rc=$?
 	[ "$_lumen_preflight_rc" -eq 10 ] && LUMEN_THEME_DEV=1
 	if [ "$LUMEN_THEME_DEV" -eq 1 ]; then
 		export LUMEN_THEME_PRELOAD_ACTIVE=1
@@ -888,11 +890,20 @@ if [ -x "$LUMEN_DIR/lumen" ]; then
 	touch "$HOME/.steam/steam/.cef-enable-remote-debugging" 2>/dev/null || true
 	touch "$HOME/.steam/debian-installation/.cef-enable-remote-debugging" 2>/dev/null || true
 	if ! pgrep -u "$(id -u)" -xf "$LUMEN_DIR/lumen" >/dev/null 2>&1; then
+		if [ "$_lumen_log" != "/dev/null" ] && [ -f "$_lumen_log" ]; then
+			_lumen_log_size="$(wc -c < "$_lumen_log" 2>/dev/null | tr -d '[:space:]')"
+			case "$_lumen_log_size" in
+				''|*[!0-9]*) _lumen_log_size=0 ;;
+			esac
+			if [ "$_lumen_log_size" -gt 262144 ]; then
+				mv -f "$_lumen_log" "$_lumen_log.1" 2>/dev/null || true
+			fi
+		fi
 		env -u LD_AUDIT -u LD_PRELOAD -u LD_LIBRARY_PATH \
 		    LUMEN_THEME_PRELOAD_ACTIVE="$LUMEN_THEME_DEV" \
 		    LUMEN_BACKEND_DIR="$LUMEN_DIR/luatools/backend" \
 		    LUMEN_LUA_DIR="$LUMEN_DIR/lua" \
-		    setsid "$LUMEN_DIR/lumen" >/dev/null 2>&1 < /dev/null &
+		    setsid "$LUMEN_DIR/lumen" >> "$_lumen_log" 2>&1 < /dev/null &
 	fi
 fi
 

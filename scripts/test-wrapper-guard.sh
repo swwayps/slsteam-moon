@@ -490,12 +490,18 @@ unset SLSM_TEST_PATTERN_CACHE SLSM_TEST_PATTERN_DELAY PATTERN_ORDER_LOG
 rm -f "$PATTERN_HELPER"
 
 # The Lumen sidecar starts even when another process only names its path in
-# its arguments (here `tail -f` on a file next to it).
+# its arguments (here `tail -f` on a file next to it), and its stderr is
+# captured in lumen-stderr.log with rotation past 256 KiB.
 reset_state
 LUMEN_TEST_DIR="$HOME_DIR/.local/share/Lumen"
 LUMEN_MARK="$HOME_DIR/lumen-started"
 mkdir -p "$LUMEN_TEST_DIR"
-printf '#!/bin/sh\ntouch "%s"\n' "$LUMEN_MARK" > "$LUMEN_TEST_DIR/lumen"
+cat > "$LUMEN_TEST_DIR/lumen" <<EOF
+#!/bin/sh
+if [ "\${LUMEN_THEME_PRELOAD_ONLY:-}" = 1 ]; then exit 0; fi
+printf '[lumen] test stderr line\n' >&2
+touch "$LUMEN_MARK"
+EOF
 chmod +x "$LUMEN_TEST_DIR/lumen"
 : > "$LUMEN_TEST_DIR/lumen.log"
 tail -f "$LUMEN_TEST_DIR/lumen.log" >/dev/null 2>&1 &
@@ -506,6 +512,18 @@ kill "$lumen_decoy" 2>/dev/null; wait "$lumen_decoy" 2>/dev/null
 [ -e "$LUMEN_MARK" ] \
   && ok "a process naming the sidecar path does not stop the sidecar" \
   || bad "the sidecar was skipped because another process names its path"
+grep -qF '[lumen] test stderr line' "$LUMEN_TEST_DIR/lumen-stderr.log" 2>/dev/null \
+  && ok "the wrapper captures Lumen stderr into lumen-stderr.log" \
+  || bad "Lumen stderr was not captured in lumen-stderr.log"
+rm -f "$LUMEN_MARK"
+head -c 270000 /dev/zero | tr '\0' 'z' > "$LUMEN_TEST_DIR/lumen-stderr.log"
+run_wrapper
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$LUMEN_MARK" ] && break; sleep 0.2; done
+[ -f "$LUMEN_TEST_DIR/lumen-stderr.log.1" ] \
+  && [ "$(wc -c < "$LUMEN_TEST_DIR/lumen-stderr.log" 2>/dev/null || echo 999999)" -lt 1024 ] \
+  && grep -qF '[lumen] test stderr line' "$LUMEN_TEST_DIR/lumen-stderr.log" 2>/dev/null \
+  && ok "an oversized lumen-stderr.log rotates to .1 on launch" \
+  || bad "oversized lumen-stderr.log did not rotate cleanly"
 rm -rf "$LUMEN_TEST_DIR" "$LUMEN_MARK"
 # The wrapper asks the user manager to start the guardian and raises notices;
 # both must reach the stubs, never the real session.
