@@ -33,6 +33,7 @@
 
 #include "dlcids.hpp"
 #include "dlc_metadata.hpp"
+#include "pending_proton.hpp"
 #include "manifeststore.hpp"
 #include "provision_cache.hpp"
 #include "provision_refresh.hpp"
@@ -266,6 +267,16 @@ void flushPendingProtonMappings();
 // True when the validated local topology has no native Linux depot and must
 // receive a live compatibility mapping before package publication.
 bool requiresProton(std::uint32_t appId) noexcept;
+
+// Finer-grained compatibility requirement: distinguishes pure non-Linux apps
+// (covered by Steam's global "0" default) from hybrid apps whose Linux depot
+// was dropped and therefore require an explicit priority-250 override.
+ProtonNeed protonNeed(std::uint32_t appId) noexcept;
+
+// One-shot runtime reconciliation on the owner IPC thread: after Steam finishes
+// registering compatibility tools, heals any managed per-app mapping pointing
+// to a tool Steam no longer recognizes without hardcoding tool names.
+void tickLiveCompatReconcile() noexcept;
 
 // Synchronously provision the managed candidates whose cache pair is missing
 // or invalid, publishing a normalized pair. Runs in setup() before the

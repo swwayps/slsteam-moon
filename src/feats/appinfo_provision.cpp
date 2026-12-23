@@ -9,6 +9,7 @@
 #include "appinfostate.hpp"
 #include "apps.hpp"
 #include "cmclient.hpp"
+#include "compatlive.hpp"
 #include "compattool.hpp"
 #include "depotkey.hpp"
 #include "emptydepot.hpp"
@@ -35,12 +36,15 @@
 #include "../log.hpp"
 #include "../sha1.hpp"
 #include "../ownerwork.hpp"
+#include "../sdk/IClientCompat.hpp"
+#include "../vftableinfo.hpp"
 #include "../bootprof.hpp"
 #include "../thread_start.hpp"
 #include "../cainfo.hpp"
 
 #include "../utils/ManifestFetch.hpp"
 #include "../utils/atomic_file.hpp"
+#include "../utils/ownerqueue.hpp"
 #include "../utils/process_lock.hpp"
 
 #include "base64/base64.hpp"
@@ -87,6 +91,14 @@ namespace
 // treating the title as "no applicable platform" (which surfaces as the
 // install committing 0 bytes / "0 mounted depots").
 std::set<uint32_t> g_needProton;
+std::mutex g_protonNeedsMu;
+std::unordered_map<uint32_t, ProtonNeed> g_protonNeeds;
+std::atomic<bool> g_liveCompatReconciled{false};
+std::atomic<std::uint64_t> g_liveCompatReadySinceUs{0};
+std::atomic<std::uint64_t> g_liveCompatLastCheckUs{0};
+constexpr std::uint64_t kLiveCompatReconcileDelayUs = 4'000'000ULL;
+constexpr std::uint64_t kLiveCompatReconcileRetryIntervalUs = 500'000ULL;
+constexpr std::uint64_t kLiveCompatReconcileTimeoutUs = 15'000'000ULL;
 // Config watcher removals can race a nonblocking cache lock. Keep a
 // retryable in-memory tombstone so the next cache publication removes the
 // corresponding pending Proton mapping instead of leaving stale state.
@@ -175,7 +187,8 @@ struct ColdRetryState
 std::unordered_map<std::uint32_t, ColdRetryState> g_coldRetries;
 
 void markProtonNeeded(uint32_t appId,
-                      const CachePublicationToken& publication)
+                      const CachePublicationToken& publication,
+                      ProtonNeed need = ProtonNeed::DefaultOrOverride)
 {
 	std::lock_guard<std::mutex> passLock(g_provisionPassMu);
 	if (!publication.managed ||
@@ -190,6 +203,15 @@ void markProtonNeeded(uint32_t appId,
 		g_pLog->debug(
 		    "AppInfoProvision: rejecting stale Proton mark for app=%u\n",
 		    appId);
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> needLock(g_protonNeedsMu);
+		g_protonNeeds[appId] = need;
+	}
+	if (need == ProtonNeed::None)
+	{
+		g_needProton.erase(appId);
 		return;
 	}
 	g_pendingProtonRemovals.erase(appId);
@@ -484,7 +506,7 @@ void pruneUnsupportedDepots(YAML::Node& body, uint32_t appId,
 			commonOsList = body["common"]["oslist"].as<std::string>();
 	}
 	catch (...) {}
-	const bool protonNeeded = requiresProtonMapping(
+	const ProtonNeed protonNeedClass = classifyProtonNeed(
 		static_cast<std::size_t>(keptContent), survivingOs, commonOsList,
 		linuxDepotDropped);
 
@@ -530,12 +552,10 @@ void pruneUnsupportedDepots(YAML::Node& body, uint32_t appId,
 	if (dropped == 0)
 	{
 		// Even when we drop nothing, the app may be natively
-		// non-Linux (e.g. the user added a windows-only title).  Mark
-		// it for Proton when no surviving depot targets Linux.
-		if (protonNeeded)
-		{
-			markProtonNeeded(appId, publication);
-		}
+		// non-Linux (e.g. the user added a windows-only title).  Record
+		// its compatibility classification so preinit and runtime healing
+		// know whether Steam's global default covers it.
+		markProtonNeeded(appId, publication, protonNeedClass);
 		return;
 	}
 
@@ -544,14 +564,10 @@ void pruneUnsupportedDepots(YAML::Node& body, uint32_t appId,
 	              appId, dropped, totalNumeric, kept);
 
 	// If none of the surviving depots target Linux natively, the app
-	// can only run through Proton.  Register it for a CompatToolMapping
-	// so Steam downloads + runs the windows depot on Linux instead of
-	// skipping it as "no applicable platform".  (Covers windows-only
-	// and windows+macos apps.)
-	if (protonNeeded)
-	{
-		markProtonNeeded(appId, publication);
-	}
+	// can only run through Proton.  Record whether Steam's global default
+	// suffices or an explicit override is needed (e.g. a hybrid app whose
+	// Linux depot had no key and was pruned).
+	markProtonNeeded(appId, publication, protonNeedClass);
 
 	// NOTE: we intentionally do NOT narrow common.oslist.  Leaving the
 	// upstream oslist (e.g. "windows,macos,linux") intact while only
@@ -570,7 +586,8 @@ namespace
 const std::string& getCacheDir();
 bool readValidatedCacheBufferLocked(uint32_t appId, std::string& wireOut,
                                     std::string& diag,
-                                    bool* requiresProton = nullptr);
+                                    bool* requiresProton = nullptr,
+                                    ProtonNeed* protonNeedOut = nullptr);
 
 struct ProvisionPassContext
 {
@@ -1135,16 +1152,136 @@ std::unordered_set<uint32_t> collectValidManifestDepotIds()
 	return depotIds;
 }
 
-// Inject a `CompatToolMapping` entry for each app in g_needProton into
-// `config/config.vdf`, so Steam runs them through Proton.  Best-effort,
-// text-level edit (same approach as DepotKey::disableShaderCache).  Only
-// adds entries that are missing; never overwrites a user's existing
-// choice.  Each entry uses the user's default Steam Play tool (the "0" key
-// of CompatToolMapping); Proton Experimental is only the fallback when no
-// default is configured.
+void scanCompatToolsDir(const std::filesystem::path& dir,
+                        std::unordered_set<std::string>& outLower) noexcept
+{
+	try
+	{
+		std::error_code ec;
+		if (!std::filesystem::is_directory(dir, ec) || ec) return;
+
+		// A path in STEAM_EXTRA_COMPAT_TOOLS_PATHS may itself be a tool root.
+		const auto directManifest = dir / "compatibilitytool.vdf";
+		if (std::filesystem::is_regular_file(directManifest, ec) && !ec)
+		{
+			std::ifstream ifs(directManifest, std::ios::binary | std::ios::ate);
+			if (ifs.is_open())
+			{
+				const std::streamsize sz = ifs.tellg();
+				if (sz > 0 && sz <= (1LL << 20))
+				{
+					std::string text(static_cast<std::size_t>(sz), '\0');
+					ifs.seekg(0, std::ios::beg);
+					if (ifs.read(text.data(), sz) && ifs.gcount() == sz)
+						CompatTool::parseCompatToolManifestNames(text, outLower);
+				}
+			}
+		}
+
+		std::filesystem::directory_iterator it(dir, ec);
+		const std::filesystem::directory_iterator end;
+		while (!ec && it != end)
+		{
+			const auto entryPath = it->path();
+			std::error_code entryEc;
+			std::filesystem::path manifestPath;
+			if (std::filesystem::is_directory(entryPath, entryEc) && !entryEc)
+			{
+				const auto nested = entryPath / "compatibilitytool.vdf";
+				if (std::filesystem::is_regular_file(nested, entryEc) && !entryEc)
+					manifestPath = nested;
+			}
+			else if (std::filesystem::is_regular_file(entryPath, entryEc) && !entryEc &&
+			         entryPath.extension() == ".vdf")
+			{
+				manifestPath = entryPath;
+			}
+			if (!manifestPath.empty())
+			{
+				std::ifstream ifs(manifestPath, std::ios::binary | std::ios::ate);
+				if (ifs.is_open())
+				{
+					const std::streamsize sz = ifs.tellg();
+					if (sz > 0 && sz <= (1LL << 20))
+					{
+						std::string text(static_cast<std::size_t>(sz), '\0');
+						ifs.seekg(0, std::ios::beg);
+						if (ifs.read(text.data(), sz) && ifs.gcount() == sz)
+							CompatTool::parseCompatToolManifestNames(text, outLower);
+					}
+				}
+			}
+			it.increment(ec);
+		}
+	}
+	catch (...) {}
+}
+
+// Dynamically collect Steam's registered compatibility tool names (lowercased)
+// from AppID 891390 in appcache/appinfo and Steam's local compatibilitytools.d
+// search paths. Fails closed (clears `outLower`) if AppID 891390 cannot be
+// read so a built-in Valve tool can never be mistaken for a removed tool.
+bool collectInstalledCompatTools(const std::string& steamRoot,
+                                 std::unordered_set<std::string>& outLower) noexcept
+{
+	outLower.clear();
+	try
+	{
+		const std::string appInfoPath = AppInfoVdf::findExistingPath();
+		if (appInfoPath.empty() ||
+		    !AppInfoVdf::extractCompatToolNames(appInfoPath, outLower))
+		{
+			outLower.clear();
+			return false;
+		}
+		if (!steamRoot.empty())
+			scanCompatToolsDir(std::filesystem::path(steamRoot) / "compatibilitytools.d", outLower);
+		scanCompatToolsDir("/usr/share/steam/compatibilitytools.d", outLower);
+		scanCompatToolsDir("/usr/local/share/steam/compatibilitytools.d", outLower);
+
+		if (const char* extra = std::getenv("STEAM_EXTRA_COMPAT_TOOLS_PATHS");
+		    extra != nullptr && extra[0] != '\0')
+		{
+			std::string_view sv(extra);
+			std::size_t i = 0;
+			while (i < sv.size())
+			{
+				std::size_t j = sv.find(':', i);
+				if (j == std::string_view::npos) j = sv.size();
+				if (j > i)
+					scanCompatToolsDir(std::filesystem::path(sv.substr(i, j - i)), outLower);
+				i = j + 1;
+			}
+		}
+		return !outLower.empty();
+	}
+	catch (...)
+	{
+		outLower.clear();
+		return false;
+	}
+}
+
+// Reconcile `CompatToolMapping` entries in `config/config.vdf` during setup()'s
+// preinit window, before Steam opens the file. Pure non-Linux titles inherit
+// Steam's global "0" default when configured; hybrid Linux-dropped titles keep
+// an explicit priority-250 override; and any managed per-app mapping pointing
+// to a tool no longer registered in AppID 891390 or compatibilitytools.d is
+// healed in one atomic write without triggering runtime Steam Play job storms.
 bool injectProtonMappings()
 {
-	if (g_needProton.empty()) return true;
+	std::unordered_map<uint32_t, ProtonNeed> needsSnapshot;
+	{
+		std::lock_guard<std::mutex> needLock(g_protonNeedsMu);
+		needsSnapshot = g_protonNeeds;
+	}
+	for (uint32_t appId : g_needProton)
+	{
+		if (needsSnapshot.find(appId) == needsSnapshot.end())
+			needsSnapshot[appId] = ProtonNeed::DefaultOrOverride;
+	}
+	if (needsSnapshot.empty()) return true;
+
 	const auto root = steamRootForConfig();
 	if (root.empty()) return false;
 	const auto path = root + "/config/config.vdf";
@@ -1169,63 +1306,40 @@ bool injectProtonMappings()
 
 	std::string content;
 	{
-		std::ifstream ifs(path);
+		std::ifstream ifs(path, std::ios::binary | std::ios::ate);
 		if (!ifs.is_open()) return false;
-		std::stringstream ss; ss << ifs.rdbuf();
-		content = ss.str();
+		const std::streamsize rawSize = ifs.tellg();
+		if (rawSize <= 0 || rawSize > (16LL << 20)) return false;
+		content.assign(static_cast<std::size_t>(rawSize), '\0');
+		ifs.seekg(0, std::ios::beg);
+		if (!ifs.read(content.data(), rawSize) || ifs.gcount() != rawSize)
+			return false;
 	}
 
-	// Locate (or create) the CompatToolMapping block under
-	// InstallConfigStore/Software/Valve/Steam.
-	std::size_t mapPos = content.find("\"CompatToolMapping\"");
-	std::size_t mapBrace = std::string::npos;
-	if (mapPos != std::string::npos)
+	// Only scan AppID 891390 + compatibilitytools.d when config.vdf actually
+	// holds at least one per-app mapping for a managed app we know about.
+	const auto existingMappings = CompatTool::parseAllMappings(content);
+	bool hasManagedPerAppMapping = false;
+	for (const auto& kv : needsSnapshot)
 	{
-		mapBrace = content.find('{', mapPos);
-	}
-	else
-	{
-		// Insert a fresh CompatToolMapping block right after the
-		// "Steam" object's opening brace.
-		const auto steamPos = content.find("\"Steam\"");
-		if (steamPos == std::string::npos) return false;
-		const auto steamBrace = content.find('{', steamPos);
-		if (steamBrace == std::string::npos) return false;
-		const std::string block =
-			"\n\t\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t\t{\n\t\t\t\t\t}";
-		content.insert(steamBrace + 1, block);
-		mapPos = content.find("\"CompatToolMapping\"");
-		mapBrace = content.find('{', mapPos);
-	}
-	if (mapBrace == std::string::npos) return false;
-
-	// Honour the user's default Steam Play compatibility tool (Settings ->
-	// Compatibility -> Default compatibility tool), stored as the special
-	// "0" key in this same block.  Fall back to Proton Experimental only
-	// when the user has not chosen a default.
-	std::string toolName = CompatTool::parseDefaultTool(content);
-	if (toolName.empty()) toolName = "proton_experimental";
-
-	int added = 0;
-	for (uint32_t appId : g_needProton)
-	{
-		// An existing entry (the user's or ours) wins.
-		if (CompatTool::hasAppMapping(content, appId))
+		const auto it = existingMappings.find(kv.first);
+		if (it != existingMappings.end() && !it->second.empty())
 		{
-			continue;
+			hasManagedPerAppMapping = true;
+			break;
 		}
-		const std::string key = "\"" + std::to_string(appId) + "\"";
-		const std::string entry =
-			"\n\t\t\t\t\t\t" + key + "\n\t\t\t\t\t\t{\n"
-			"\t\t\t\t\t\t\t\"name\"\t\t\"" + toolName + "\"\n"
-			"\t\t\t\t\t\t\t\"config\"\t\t\"\"\n"
-			"\t\t\t\t\t\t\t\"priority\"\t\t\"250\"\n"
-			"\t\t\t\t\t\t}";
-		content.insert(mapBrace + 1, entry);
-		++added;
 	}
 
-	if (added == 0) return true;
+	std::unordered_set<std::string> knownToolsLower;
+	if (hasManagedPerAppMapping)
+		(void)collectInstalledCompatTools(root, knownToolsLower);
+
+	CompatTool::PreinitReconcileStats stats;
+	if (!CompatTool::reconcilePreinitConfig(
+	        content, needsSnapshot, knownToolsLower, &stats))
+	{
+		return true;
+	}
 
 	std::string writeError;
 	if (!AtomicFile::writeIfUnchanged(path, expected, content, writeError))
@@ -1235,18 +1349,20 @@ bool injectProtonMappings()
 		    writeError.c_str());
 		return false;
 	}
-	g_pLog->infoOnce("AppInfoProvision: injected %d Proton CompatToolMapping entr%s (tool=%s) into config.vdf\n",
-	             added, added == 1 ? "y" : "ies", toolName.c_str());
+	g_pLog->infoOnce(
+	    "AppInfoProvision: updated CompatToolMapping in config.vdf "
+	    "(added=%zu, cleared=%zu, updated=%zu, tool=%s)\n",
+	    stats.added, stats.cleared, stats.updated, stats.toolUsed.c_str());
 	return true;
 }
 
-bool requiresProtonFromBody(const YAML::Node& body) noexcept
+ProtonNeed classifyProtonNeedFromBody(const YAML::Node& body) noexcept
 {
 	try
 	{
 		const YAML::Node depots =
 			body && body.IsMap() ? body["depots"] : YAML::Node();
-		if (!depots || !depots.IsMap()) return false;
+		if (!depots || !depots.IsMap()) return ProtonNeed::None;
 
 		std::size_t contentDepots = 0;
 		std::set<std::string> depotOs;
@@ -1269,22 +1385,55 @@ bool requiresProtonFromBody(const YAML::Node& body) noexcept
 		std::string commonOsList;
 		if (body["common"] && body["common"]["oslist"])
 			commonOsList = body["common"]["oslist"].as<std::string>("");
-		return requiresProtonMapping(contentDepots, depotOs, commonOsList);
+		if (!requiresProtonMapping(contentDepots, depotOs, commonOsList))
+			return ProtonNeed::None;
+		return classifyProtonNeed(contentDepots, depotOs, commonOsList);
 	}
 	catch (...)
 	{
-		return false;
+		return ProtonNeed::None;
+	}
+}
+ProtonNeed cachedWireProtonNeed(const std::string& wire) noexcept
+{
+	try
+	{
+		if (wire.empty()) return ProtonNeed::None;
+		return classifyProtonNeedFromBody(KvText::parseAppinfo(wire));
+	}
+	catch (...)
+	{
+		return ProtonNeed::None;
 	}
 }
 bool cachedWireRequiresProton(const std::string& wire) noexcept
 {
+	return cachedWireProtonNeed(wire) != ProtonNeed::None;
+}
+bool readConfigVdfContent(std::string& contentOut) noexcept
+{
+	contentOut.clear();
 	try
 	{
-		if (wire.empty()) return false;
-		return requiresProtonFromBody(KvText::parseAppinfo(wire));
+		const auto root = steamRootForConfig();
+		if (root.empty()) return false;
+		const auto path = root + "/config/config.vdf";
+		std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+		if (!ifs.is_open()) return false;
+		const std::streamsize rawSize = ifs.tellg();
+		if (rawSize <= 0 || rawSize > (16LL << 20)) return false;
+		contentOut.assign(static_cast<std::size_t>(rawSize), '\0');
+		ifs.seekg(0, std::ios::beg);
+		if (!ifs.read(contentOut.data(), rawSize) || ifs.gcount() != rawSize)
+		{
+			contentOut.clear();
+			return false;
+		}
+		return true;
 	}
 	catch (...)
 	{
+		contentOut.clear();
 		return false;
 	}
 }
@@ -1331,7 +1480,8 @@ bool cacheMetadataMarkerAllowsRead(
 }
 
 bool readValidatedCacheBufferLocked(uint32_t appId, std::string& wireOut,
-                                    std::string& diag, bool* requiresProton)
+                                    std::string& diag, bool* requiresProton,
+                                    ProtonNeed* protonNeedOut)
 {
 	try
 	{
@@ -1377,7 +1527,16 @@ bool readValidatedCacheBufferLocked(uint32_t appId, std::string& wireOut,
 			const auto* found = g_cacheValidationMemo.find(identity);
 			if (found != nullptr && found->valid)
 			{
-				if (requiresProton) *requiresProton = cachedWireRequiresProton(wire);
+				if (requiresProton || protonNeedOut)
+				{
+					const ProtonNeed need = protonNeedOut
+						? cachedWireProtonNeed(wire)
+						: (cachedWireRequiresProton(wire)
+						       ? ProtonNeed::DefaultOrOverride
+						       : ProtonNeed::None);
+					if (requiresProton) *requiresProton = need != ProtonNeed::None;
+					if (protonNeedOut) *protonNeedOut = need;
+				}
 				wireOut = std::move(wire);
 				return true;
 			}
@@ -1410,7 +1569,12 @@ bool readValidatedCacheBufferLocked(uint32_t appId, std::string& wireOut,
 			std::lock_guard<std::mutex> validationLock(g_cacheValidationMu);
 			g_cacheValidationMemo.set(identity, CacheValidationResult{true, {}});
 		}
-		if (requiresProton) *requiresProton = requiresProtonFromBody(appNode);
+		if (requiresProton || protonNeedOut)
+		{
+			const ProtonNeed need = classifyProtonNeedFromBody(appNode);
+			if (requiresProton) *requiresProton = need != ProtonNeed::None;
+			if (protonNeedOut) *protonNeedOut = need;
+		}
 		wireOut = std::move(wire);
 		return true;
 	}
@@ -1788,6 +1952,142 @@ bool requiresProton(std::uint32_t appId) noexcept
 	catch (...)
 	{
 		return false;
+	}
+}
+
+ProtonNeed protonNeed(std::uint32_t appId) noexcept
+{
+	if (appId == 0) return ProtonNeed::None;
+	try
+	{
+		std::lock_guard<std::mutex> needLock(g_protonNeedsMu);
+		const auto it = g_protonNeeds.find(appId);
+		return it != g_protonNeeds.end() ? it->second : ProtonNeed::None;
+	}
+	catch (...)
+	{
+		return ProtonNeed::None;
+	}
+}
+
+void tickLiveCompatReconcile() noexcept
+{
+	if (g_liveCompatReconciled.load(std::memory_order_relaxed))
+		return;
+	IClientCompat* const compat = g_pClientCompat;
+	if (compat == nullptr || !g_currentSteamId.isSet())
+		return;
+	if (!OwnerWork::onOwnerThread())
+		return;
+
+	if (VFTIndexes::IClientCompat::GetCompatToolDisplayName.index ==
+	        VFTableInfo_t::NO_INDEX ||
+	    VFTIndexes::IClientCompat::GetCompatToolName.index ==
+	        VFTableInfo_t::NO_INDEX ||
+	    VFTIndexes::IClientCompat::SpecifyCompatTool.index ==
+	        VFTableInfo_t::NO_INDEX)
+	{
+		g_liveCompatReconciled.store(true, std::memory_order_release);
+		return;
+	}
+
+	const std::uint64_t now = OwnerQueue::monotonicUs();
+	std::uint64_t since =
+		g_liveCompatReadySinceUs.load(std::memory_order_relaxed);
+	if (since == 0)
+	{
+		g_liveCompatReadySinceUs.compare_exchange_strong(
+			since, now, std::memory_order_acq_rel);
+		return;
+	}
+	if (now < since || (now - since) < kLiveCompatReconcileDelayUs)
+		return;
+	const std::uint64_t lastCheck =
+		g_liveCompatLastCheckUs.load(std::memory_order_relaxed);
+	if (lastCheck != 0 && now >= lastCheck &&
+	    (now - lastCheck) < kLiveCompatReconcileRetryIntervalUs)
+		return;
+	g_liveCompatLastCheckUs.store(now, std::memory_order_relaxed);
+
+	try
+	{
+		const char* rawGlobal = compat->getCompatToolName(0);
+		const std::string globalTool = rawGlobal ? rawGlobal : "";
+		const bool globalRegistered =
+			!globalTool.empty() &&
+			CompatLive::isToolRegistered(compat, globalTool.c_str());
+
+		constexpr const char* kFallbackTool = "proton_experimental";
+		const bool fallbackRegistered =
+			globalTool.empty() &&
+			CompatLive::isToolRegistered(compat, kFallbackTool);
+
+		// Wait until Steam's tool registry has loaded the active global tool
+		// (or its built-in fallback when no global tool is set) so we never
+		// mistake an unregistered startup window for a removed tool.
+		if ((!globalTool.empty() && !globalRegistered) ||
+		    (globalTool.empty() && !fallbackRegistered))
+		{
+			if ((now - since) < kLiveCompatReconcileTimeoutUs)
+				return;
+			g_liveCompatReconciled.store(true, std::memory_order_release);
+			if (g_pLog)
+			{
+				g_pLog->debug(
+				    "AppInfoProvision: skipped live CompatToolMapping reconcile "
+				    "(no registered replacement tool after %llu ms)\n",
+				    static_cast<unsigned long long>((now - since) / 1000ULL));
+			}
+			return;
+		}
+
+		std::string configContent;
+		if (!readConfigVdfContent(configContent))
+		{
+			g_liveCompatReconciled.store(true, std::memory_order_release);
+			return;
+		}
+		const auto mappings = CompatTool::parseAllMappings(configContent);
+		const auto managed = g_config.managedAppIds.get();
+		std::unordered_map<uint32_t, ProtonNeed> needs;
+		{
+			std::lock_guard<std::mutex> needLock(g_protonNeedsMu);
+			needs = g_protonNeeds;
+		}
+
+		std::size_t cleared = 0;
+		std::size_t updated = 0;
+		for (const uint32_t appId : managed)
+		{
+			const auto needIt = needs.find(appId);
+			if (needIt == needs.end())
+				continue;
+			const auto mapIt = mappings.find(appId);
+			const std::string_view configuredTool =
+				mapIt != mappings.end() ? std::string_view(mapIt->second)
+				                        : std::string_view{};
+			const CompatLive::ReconcileKind applied = CompatLive::applyReconcile(
+				compat, appId, configuredTool, needIt->second,
+				globalTool, globalRegistered,
+				kFallbackTool, fallbackRegistered);
+			if (applied == CompatLive::ReconcileKind::ClearOverride)
+				++cleared;
+			else if (applied == CompatLive::ReconcileKind::SetOverride)
+				++updated;
+		}
+
+		g_liveCompatReconciled.store(true, std::memory_order_release);
+		if ((cleared != 0 || updated != 0) && g_pLog)
+		{
+			g_pLog->info(
+			    "AppInfoProvision: reconciled live CompatToolMapping for %zu "
+			    "managed app(s) (cleared=%zu, updated=%zu)\n",
+			    managed.size(), cleared, updated);
+		}
+	}
+	catch (...)
+	{
+		g_liveCompatReconciled.store(true, std::memory_order_release);
 	}
 }
 
@@ -2922,12 +3222,28 @@ ProvisionPassSummary provisionRequestedApps(
 					runtimePublished.push_back(request);
 		}
 	});
+	bool loadedConfigMappings = false;
+	std::unordered_map<std::uint32_t, std::string> configMappings;
 	for (const auto& request : runtimePublished)
 	{
-		if (requiresProton(request.appId))
+		const ProtonNeed need = protonNeed(request.appId);
+		if (need != ProtonNeed::None)
 		{
+			bool clearStale = false;
+			if (need == ProtonNeed::DefaultOrOverride)
+			{
+				if (!loadedConfigMappings)
+				{
+					loadedConfigMappings = true;
+					std::string configContent;
+					if (readConfigVdfContent(configContent))
+						configMappings = CompatTool::parseAllMappings(configContent);
+				}
+				const auto mapIt = configMappings.find(request.appId);
+				clearStale = mapIt != configMappings.end() && !mapIt->second.empty();
+			}
 			(void)OwnerWork::submitCompatReadiness(
-				request.appId, request.managedGeneration);
+				request.appId, request.managedGeneration, clearStale);
 		}
 		else
 		{
@@ -3074,11 +3390,18 @@ void flushPendingProtonMappings()
 		ProcessLock::FileLock cacheLock(cacheLockPath(), false);
 		std::string wire;
 		std::string diag;
-		bool proton = false;
+		ProtonNeed need = ProtonNeed::None;
 		if (!cacheLockHeldElsewhere(cacheLock) &&
-			readValidatedCacheBufferLocked(appId, wire, diag, &proton) && proton)
+			readValidatedCacheBufferLocked(appId, wire, diag, nullptr, &need))
 		{
-			g_needProton.insert(appId);
+			{
+				std::lock_guard<std::mutex> needLock(g_protonNeedsMu);
+				g_protonNeeds[appId] = need;
+			}
+			if (need != ProtonNeed::None)
+			{
+				g_needProton.insert(appId);
+			}
 		}
 	}
 	const auto loaded = loadPendingProtonMappings();
@@ -3086,19 +3409,20 @@ void flushPendingProtonMappings()
 	{
 		// A lock/read/parse failure is not evidence that the file is empty.
 		// Leave both the on-disk mappings and any in-memory retry state intact.
-		if (!g_needProton.empty()) (void)injectProtonMappings();
+		(void)injectProtonMappings();
 		return;
 	}
 	if (loaded.status == PendingProtonFileStatus::Missing)
 	{
-		if (!g_needProton.empty()) (void)injectProtonMappings();
+		(void)injectProtonMappings();
 		return;
 	}
 	g_needProton.insert(loaded.ids.begin(), loaded.ids.end());
 	if (g_needProton.empty())
 	{
-		// This also removes entries left behind by a previous config removal;
-		// the valid file was filtered against current management above.
+		// Still reconcile any stale per-app overrides on native-Linux managed
+		// apps, and drop leftover pending entries from previous removals.
+		(void)injectProtonMappings();
 		(void)clearPendingProtonMappingsIfUnchanged(loaded.fileIds);
 		return;
 	}
@@ -3744,6 +4068,10 @@ bool forgetAppImpl(uint32_t appId, bool preserveTicketArtifacts)
 			g_cacheReadInvalidated.insert(appId);
 		}
 		g_needProton.erase(appId);
+		{
+			std::lock_guard<std::mutex> needLock(g_protonNeedsMu);
+			g_protonNeeds.erase(appId);
+		}
 		g_pendingProtonRemovals.insert(appId);
 	}
 	{

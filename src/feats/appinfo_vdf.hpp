@@ -142,6 +142,15 @@ namespace AppInfoVdf
 		void* context,
 		MetadataCommitGuard guard);
 
+	// Read Steam's built-in compatibility tool names and aliases from AppID
+	// 891390 ("Steam Play 2.0 Manifests") in the on-disk appinfo cache (both
+	// v42 sharded — reading only its single shard — and monolithic v41).
+	// Appends ASCII-lowercased names to `outLower` and returns true only when
+	// at least one built-in tool name was read cleanly (fail-closed otherwise).
+	bool extractCompatToolNames(
+		const std::string& path,
+		std::unordered_set<std::string>& outLower) noexcept;
+
 	// Startup companion for metadata-only child caches. Validates each record
 	// against its currently managed base and merges it in the same v41
 	// transaction as normal cached base records.

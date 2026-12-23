@@ -69,7 +69,8 @@ namespace
 		{
 			const auto pushed = queue().push(
 				OwnerQueue::Command::ensureCompat(
-					cmd.appId(), cmd.managedGeneration(), next, cmd.busySinceUs()),
+					cmd.appId(), cmd.managedGeneration(), next,
+					cmd.busySinceUs(), cmd.clearStaleOverride()),
 				OwnerQueue::monotonicUs());
 			if (pushed != OwnerQueue::PushResult::Full)
 				return;
@@ -99,7 +100,8 @@ namespace
 			return;
 		}
 		g_busy.push_back(OwnerQueue::Command::ensureCompat(
-			cmd.appId(), cmd.managedGeneration(), cmd.attempt(), since));
+			cmd.appId(), cmd.managedGeneration(), cmd.attempt(), since,
+			cmd.clearStaleOverride()));
 		if (g_busyDueUs.load(std::memory_order_relaxed) == 0)
 			g_busyDueUs.store(now + kBusyRetryUs, std::memory_order_relaxed);
 	}
@@ -177,7 +179,8 @@ namespace
 					break;
 				}
 
-				const auto result = CompatLive::step(compat, cmd.appId());
+				const auto result = CompatLive::step(
+					compat, cmd.appId(), cmd.clearStaleOverride());
 
 				// Ready       -> an effective mapping already resolves for the
 				//                app (a config.vdf entry loaded at boot, a global
@@ -414,12 +417,13 @@ namespace OwnerWork
 
 	Mode submitCompatReadiness(
 		std::uint32_t appId,
-		std::uint64_t managedGeneration)
+		std::uint64_t managedGeneration,
+		bool clearStaleOverride)
 	{
 		if (!compatReadinessRequestValid(appId, managedGeneration))
 			return Mode::Abandoned;
 		return submitBatch({ OwnerQueue::Command::ensureCompat(
-			appId, managedGeneration, 0) });
+			appId, managedGeneration, 0, 0, clearStaleOverride) });
 	}
 
 

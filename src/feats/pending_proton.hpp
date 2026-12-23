@@ -103,6 +103,37 @@ inline bool requiresProtonMapping(
 	return !nativeLinuxAvailable;
 }
 
+// Distinguish why an app needs Proton so pure Windows-only titles can inherit
+// Steam's global Steam Play default ("0", priority 75) while hybrid titles
+// whose Linux depot was dropped still receive an explicit override (>100) to
+// stop Steam from selecting the missing native Linux build.
+enum class ProtonNeed : std::uint8_t
+{
+	None = 0,
+	DefaultOrOverride = 1,
+	ExplicitOverride = 2,
+};
+
+inline ProtonNeed classifyProtonNeed(
+	std::size_t keptContentDepots,
+	const std::set<std::string>& depotOs,
+	std::string_view commonOsList,
+	bool linuxDepotDropped = false)
+{
+	if (!requiresProtonMapping(keptContentDepots, depotOs, commonOsList,
+	                           linuxDepotDropped))
+	{
+		return ProtonNeed::None;
+	}
+	const auto commonOs = parsePlatformOsList(commonOsList);
+	// When common.oslist advertises Linux, Steam raises the compatibility
+	// priority floor to 100 and ignores the global "0" default (priority 75).
+	// When common.oslist is absent, keep the conservative explicit override.
+	if (commonOs.empty() || commonOs.count("linux") != 0)
+		return ProtonNeed::ExplicitOverride;
+	return ProtonNeed::DefaultOrOverride;
+}
+
 // Parse one complete proton-mappings.pending record. The file format is one
 // non-zero uint32 appid per whitespace-delimited token. A malformed token
 // invalidates the entire record so callers never replace a valid file with a

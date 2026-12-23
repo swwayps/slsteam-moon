@@ -1964,6 +1964,140 @@ bool binaryVdfHasDepots(const std::vector<uint8_t>& data,
 	}
 	return true;
 }
+
+void addLowerToolName(std::unordered_set<std::string>& outLower,
+                      std::string_view token)
+{
+	while (!token.empty() &&
+	       (token.front() == ' ' || token.front() == '\t' ||
+	        token.front() == '\r' || token.front() == '\n'))
+		token.remove_prefix(1);
+	while (!token.empty() &&
+	       (token.back() == ' ' || token.back() == '\t' ||
+	        token.back() == '\r' || token.back() == '\n'))
+		token.remove_suffix(1);
+	if (token.empty()) return;
+	std::string lowered;
+	lowered.reserve(token.size());
+	for (char c : token)
+		lowered.push_back(static_cast<char>(
+			Ascii::toLower(static_cast<unsigned char>(c))));
+	outLower.insert(std::move(lowered));
+}
+
+void addLowerToolAliases(std::unordered_set<std::string>& outLower,
+                         std::string_view csv)
+{
+	size_t i = 0;
+	while (i < csv.size())
+	{
+		size_t j = csv.find(',', i);
+		if (j == std::string_view::npos) j = csv.size();
+		addLowerToolName(outLower, csv.substr(i, j - i));
+		i = j + 1;
+	}
+}
+
+bool extractCompatToolsFromBinaryVdf(
+	const std::vector<uint8_t>& data,
+	const AppInfoFile& file,
+	std::unordered_set<std::string>& outLower) noexcept
+{
+	if (data.empty()) return false;
+	size_t pos = 0;
+	while (pos < data.size())
+	{
+		const uint8_t rootType = data[pos++];
+		if (rootType == KV::End || rootType == KV::AlternateEnd) return false;
+		if (data.size() - pos < sizeof(uint32_t)) return false;
+		const uint32_t rootKeyIdx = readLE<uint32_t>(data.data() + pos);
+		pos += sizeof(uint32_t);
+		if (rootKeyIdx >= file.strings.size()) return false;
+		if (rootType != KV::ChildObject ||
+		    !equalsIgnoreCaseAscii(file.strings[rootKeyIdx], "appinfo"))
+		{
+			if (!skipBinaryKvValue(data, pos, rootType, 1)) return false;
+			continue;
+		}
+		while (pos < data.size())
+		{
+			const uint8_t secType = data[pos++];
+			if (secType == KV::End || secType == KV::AlternateEnd) return false;
+			if (data.size() - pos < sizeof(uint32_t)) return false;
+			const uint32_t secKeyIdx = readLE<uint32_t>(data.data() + pos);
+			pos += sizeof(uint32_t);
+			if (secKeyIdx >= file.strings.size()) return false;
+			if (secType != KV::ChildObject ||
+			    !equalsIgnoreCaseAscii(file.strings[secKeyIdx], "extended"))
+			{
+				if (!skipBinaryKvValue(data, pos, secType, 2)) return false;
+				continue;
+			}
+			while (pos < data.size())
+			{
+				const uint8_t extType = data[pos++];
+				if (extType == KV::End || extType == KV::AlternateEnd) return false;
+				if (data.size() - pos < sizeof(uint32_t)) return false;
+				const uint32_t extKeyIdx = readLE<uint32_t>(data.data() + pos);
+				pos += sizeof(uint32_t);
+				if (extKeyIdx >= file.strings.size()) return false;
+				if (extType != KV::ChildObject ||
+				    !equalsIgnoreCaseAscii(file.strings[extKeyIdx], "compat_tools"))
+				{
+					if (!skipBinaryKvValue(data, pos, extType, 3)) return false;
+					continue;
+				}
+				const size_t before = outLower.size();
+				while (pos < data.size())
+				{
+					const uint8_t toolType = data[pos++];
+					if (toolType == KV::End || toolType == KV::AlternateEnd)
+						return outLower.size() > before;
+					if (data.size() - pos < sizeof(uint32_t)) return false;
+					const uint32_t toolKeyIdx = readLE<uint32_t>(data.data() + pos);
+					pos += sizeof(uint32_t);
+					if (toolKeyIdx >= file.strings.size()) return false;
+					if (toolType != KV::ChildObject)
+					{
+						if (!skipBinaryKvValue(data, pos, toolType, 4)) return false;
+						continue;
+					}
+					addLowerToolName(outLower, file.strings[toolKeyIdx]);
+					while (pos < data.size())
+					{
+						const uint8_t propType = data[pos++];
+						if (propType == KV::End || propType == KV::AlternateEnd)
+							break;
+						if (data.size() - pos < sizeof(uint32_t)) return false;
+						const uint32_t propKeyIdx = readLE<uint32_t>(data.data() + pos);
+						pos += sizeof(uint32_t);
+						if (propKeyIdx >= file.strings.size()) return false;
+						if (propType == KV::String &&
+						    equalsIgnoreCaseAscii(file.strings[propKeyIdx], "aliases"))
+						{
+							const auto* begin = data.data() + pos;
+							const auto* nul = static_cast<const uint8_t*>(
+								std::memchr(begin, 0, data.size() - pos));
+							if (!nul) return false;
+							addLowerToolAliases(
+								outLower,
+								std::string_view(
+									reinterpret_cast<const char*>(begin),
+									static_cast<size_t>(nul - begin)));
+							pos += static_cast<size_t>(nul - begin) + 1;
+							continue;
+						}
+						if (!skipBinaryKvValue(data, pos, propType, 5)) return false;
+					}
+				}
+				return outLower.size() > before;
+			}
+			return false;
+		}
+		return false;
+	}
+	return false;
+}
 } // namespace
 
 std::optional<HeldEntry> heldEntry(uint32_t appId) noexcept
@@ -2642,6 +2776,41 @@ int injectValidatedMetadataAppsGuarded(
 		              std::move(splicedDepotEntries));
 	}
 	return accounted;
+}
+
+bool extractCompatToolNames(
+	const std::string& path,
+	std::unordered_set<std::string>& outLower) noexcept
+{
+	if (path.empty()) return false;
+	try
+	{
+		constexpr uint32_t kSteamPlayManifestsAppId = 891390u;
+		AppInfoFile file;
+		std::string err;
+		if (isShardedDir(path))
+		{
+			const uint32_t shard = shardIndexForApp(kSteamPlayManifestsAppId);
+			if (!readV42(shardFilePath(path, shard), shard, file, err))
+				return false;
+		}
+		else
+		{
+			if (!readV41(path, file, err))
+				return false;
+		}
+		for (const AppEntry& entry : file.apps)
+		{
+			if (entry.appid == kSteamPlayManifestsAppId)
+				return extractCompatToolsFromBinaryVdf(
+					entry.binary_vdf, file, outLower);
+		}
+		return false;
+	}
+	catch (...)
+	{
+		return false;
+	}
 }
 
 #ifdef APPINFO_VDF_TESTING

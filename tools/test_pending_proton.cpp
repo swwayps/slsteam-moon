@@ -82,6 +82,36 @@ int main()
 		          /*keptDepots=*/3, os, "windows,linux", /*linuxDepotDropped=*/true),
 		      "an untagged depot is not the Linux build when the Linux depot was dropped");
 	}
+	CHECK(AppInfoProvision::classifyProtonNeed(
+	          /*keptDepots=*/1, {}, "windows") ==
+	          AppInfoProvision::ProtonNeed::DefaultOrOverride,
+	      "pure windows app can inherit Steam's global default");
+	CHECK(AppInfoProvision::classifyProtonNeed(
+	          /*keptDepots=*/1, {"windows", "macos"}, "windows,macos") ==
+	          AppInfoProvision::ProtonNeed::DefaultOrOverride,
+	      "windows+macos app without linux can inherit Steam's global default");
+	CHECK(AppInfoProvision::classifyProtonNeed(
+	          /*keptDepots=*/1, {"windows"}, "windows,macos,linux") ==
+	          AppInfoProvision::ProtonNeed::ExplicitOverride,
+	      "hybrid app whose linux depot is missing needs an explicit override");
+	CHECK(AppInfoProvision::classifyProtonNeed(
+	          /*keptDepots=*/1, {"windows", "*"}, "windows,linux",
+	          /*linuxDepotDropped=*/true) ==
+	          AppInfoProvision::ProtonNeed::ExplicitOverride,
+	      "hybrid app with dropped linux depot + untagged shared depot needs explicit override");
+	CHECK(AppInfoProvision::classifyProtonNeed(
+	          /*keptDepots=*/1, {"windows", "*"}, "") ==
+	          AppInfoProvision::ProtonNeed::ExplicitOverride,
+	      "missing common.oslist stays conservative with an explicit override");
+	CHECK(AppInfoProvision::classifyProtonNeed(
+	          /*keptDepots=*/1, {"windows", "linux"}, "windows,linux") ==
+	          AppInfoProvision::ProtonNeed::None,
+	      "native linux app needs no Proton mapping");
+	CHECK(AppInfoProvision::classifyProtonNeed(
+	          /*keptDepots=*/0, {}, "windows") ==
+	          AppInfoProvision::ProtonNeed::None,
+	      "zero content depots need no Proton mapping");
+
 	std::ifstream provisionSource("src/feats/appinfo_provision.cpp");
 	const std::string provisionText(
 		(std::istreambuf_iterator<char>(provisionSource)),

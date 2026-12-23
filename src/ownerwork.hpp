@@ -125,7 +125,8 @@ namespace OwnerWork
 	// thread. Package ownership is published only after confirmation.
 	Mode submitCompatReadiness(
 		std::uint32_t appId,
-		std::uint64_t managedGeneration);
+		std::uint64_t managedGeneration,
+		bool clearStaleOverride = false);
 
 	// Staleness sweep. Called from the watcher loop's bounded poll timeout (and
 	// from each submit); a no-op unless something has been pending longer than

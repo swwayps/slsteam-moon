@@ -25,6 +25,7 @@
 #include "sdk/IClientUtils.hpp"
 
 #include "feats/achievements.hpp"
+#include "feats/appinfo_provision.hpp"
 #include "feats/stats_policy.hpp"
 #include "feats/appinfostate.hpp"
 #include "feats/appticket.hpp"
@@ -541,6 +542,7 @@ static uint32_t hkSteamEngine_ProcessIPCFrame(
 			if (interface == EIPCInterface::Utils)
 			{
 				SLSAPI::runIPCFrame();
+				AppInfoProvision::tickLiveCompatReconcile();
 			}
 		}
 		catch (...)
