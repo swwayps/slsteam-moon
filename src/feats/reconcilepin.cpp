@@ -27,30 +27,8 @@
 
 namespace
 {
-	// EvaluateConfigChanges on x86-64: (ctx, CUser*, flag); the third value is
-	// passed through pointer-sized so no register bits are dropped.
-	using ReconFn_t = std::uintptr_t (*)(
-	    void* ctx, void* user, std::uintptr_t a2);
-
-	ReconFn_t    g_orig = nullptr;
-	lm_address_t g_addr = LM_ADDRESS_BAD;
-	lm_address_t g_tramp = LM_ADDRESS_BAD;
-	lm_size_t    g_size = 0;
-
 	bool g_pinActive = false;   // SLSSTEAM_RECONCILE_PIN: perform the gid rewrite
 
-	// ctx layout on x86-64 (entry reads `mov edx,[rdi+8]` for the flags and
-	// `[rbx+0xc]` for the app id; i386 had +0x04 / +0x08).
-	constexpr size_t kCtxFlagsOff = 0x08;
-	constexpr size_t kCtxAppIdOff = 0x0c;
-	// The depot CUtlVector inside ctx moves when Steam grows the context
-	// (0xc0 on the x86-64 clients), so it is decoded from
-	// EvaluateConfigChanges at setup.  0 = not located: the ctx-vector patch
-	// stays off instead of rewriting whatever field now sits at a stale offset.
-	size_t g_ctxDepotVecOff = 0;
-	constexpr size_t kCtxVecCountOff = offsetof(CUtlVector<char>, size);
-	// flag bit marking the TARGET/appinfo ctx (vs the ACTIVE/installed ctx).
-	constexpr uint32_t kFlagTargetSide = 0x8;
 	// DepotEntry: DepotId @ +0, ManifestGid @ +0x8, Size @ +0x10,
 	// stride 0x20.
 	constexpr size_t kDepotEntryStride = ManagedDepotFilter::kDepotEntryStride;
@@ -107,41 +85,13 @@ namespace
 		    });
 	}
 
-	// Keep the reconciler's TARGET set aligned with the install planner, then
-	// apply configured gid pins.  The ACTIVE/installed side is never changed:
-	// real updates and the first public->pinned transition remain visible.
-	void patchTargetCtx(void* ctxv, uint32_t appId, uint32_t flags)
-	{
-		if (!(flags & kFlagTargetSide)) return;       // target/appinfo side only
-		if (g_ctxDepotVecOff == 0) return;            // layout not decoded
-
-		auto* ctx = reinterpret_cast<uint8_t*>(ctxv);
-		auto* base = *reinterpret_cast<uint8_t* const*>(ctx + g_ctxDepotVecOff);
-		auto* const countPtr = reinterpret_cast<int32_t*>(
-		    ctx + g_ctxDepotVecOff + kCtxVecCountOff);
-		int32_t count = *countPtr;
-		if (!base || count <= 0 || count > kMaxDepots) return;
-
-		count = filterEmptyManaged(base, count, appId, "target-ctx");
-		*countPtr = count;
-
-		if (!g_pinActive) return;
-
-		auto* e = base;
-		for (int32_t i = 0; i < count; ++i, e += kDepotEntryStride)
-		{
-			const uint32_t depotId = *reinterpret_cast<const uint32_t*>(e);
-			const uint64_t pin = g_config.getManifestPin(appId, depotId);
-			if (!pin) continue;
-			applyPinnedEntry("target-ctx", appId, e, depotId, pin);
-		}
-	}
-
 	// --- the TARGET-LOCAL fix (the [rbp-0x110] CUtlVector on x86-64) ------
 	//
-	// The divergent gid can sit in this local instead of the context depot
-	// vector. It is filled after entry, so EvaluateConfigChanges' own builder
-	// call is redirected.
+	// EvaluateConfigChanges compares CAppUpdateInfo::m_vecInstalledDepots
+	// (the installed/active side — NEVER touched) against this stack-local
+	// target vector populated by CUserAppManager::BuildDepotDependency.
+	// Redirecting that single call lets us filter empty managed depots and
+	// apply configured ManifestPins to the desired target only.
 	//
 	// CUtlVector<DepotEntry>: SDK layout, element base @ +0x0, size @ +0x10.
 	constexpr size_t kVecBaseOff = offsetof(CUtlMemory<char>, base);
@@ -288,22 +238,6 @@ namespace
 		             reinterpret_cast<void*>(builderAddr));
 		return true;
 	}
-
-	std::uintptr_t hkEvaluate(void* ctx, void* user, std::uintptr_t a2)
-	{
-		if (ctx)
-		{
-			ReconcilePin::detail::runPatched([&]
-			{
-				const auto* c = reinterpret_cast<const uint8_t*>(ctx);
-				const uint32_t appId = *reinterpret_cast<const uint32_t*>(c + kCtxAppIdOff);
-				const uint32_t flags = *reinterpret_cast<const uint32_t*>(c + kCtxFlagsOff);
-
-				patchTargetCtx(ctx, appId, flags);
-			}, notePatchFailure);
-		}
-		return g_orig(ctx, user, a2);
-	}
 }
 
 
@@ -328,46 +262,18 @@ namespace ReconcilePin
 			return false;
 		}
 
-		// Decode the ctx depot-vector offset before the detour can run, reading
-		// no further than the end of the code segment.
-		g_ctxDepotVecOff = 0;
-		lm_segment_t segment{};
-		if (LM_FindSegment(pat.address, &segment) && segment.end > pat.address)
+		// Redirect EvaluateConfigChanges' builder call so the stack-local target
+		// depot vector ([rbp-0x110]) is patched without ever modifying
+		// CAppUpdateInfo::m_vecInstalledDepots (the active/installed side).
+		if (!installBuildTargetHook(pat.address))
 		{
-			const size_t readable = static_cast<size_t>(segment.end - pat.address);
-			const long vecOff = ReconcilePin::detail::findCtxDepotVectorOffset(
-			    reinterpret_cast<const uint8_t*>(pat.address),
-			    readable < ReconcilePin::detail::kCtxDepotLoopScanLen
-			        ? readable : ReconcilePin::detail::kCtxDepotLoopScanLen);
-			if (vecOff > 0) g_ctxDepotVecOff = static_cast<size_t>(vecOff);
-		}
-		if (g_ctxDepotVecOff == 0)
-		{
-			g_pLog->warn("%s", "ReconcilePin: context depot vector not located; "
-			                    "ctx-vector fix disabled\n");
-		}
-
-		g_addr = pat.address;
-		g_size = LM_HookCode(g_addr,
-		                     reinterpret_cast<lm_address_t>(&hkEvaluate),
-		                     &g_tramp);
-		if (!g_size || g_tramp == LM_ADDRESS_BAD)
-		{
-			g_pLog->warn("ReconcilePin: failed to install hook\n");
-			g_addr = LM_ADDRESS_BAD;
-			g_tramp = LM_ADDRESS_BAD;
-			g_size = 0;
+			g_pLog->warn("ReconcilePin: target-vector hook failed; loop fix disabled\n");
 			return false;
 		}
-		g_orig = reinterpret_cast<ReconFn_t>(g_tramp);
-		g_pLog->info("ReconcilePin: hooked EvaluateConfigChanges at %p "
-		             "(pin=%d empty=1 ctx_depots=+0x%zx)\n",
-		             reinterpret_cast<void*>(g_addr),
-		             static_cast<int>(g_pinActive), g_ctxDepotVecOff);
-
-		// Redirect EvaluateConfigChanges' builder call so the -0x90(ebp) target local
-		// is patched too, even with pinning off: the empty-depot filter always runs.
-		installBuildTargetHook(g_addr);
+		g_pLog->info("ReconcilePin: hooked EvaluateConfigChanges target builder at %p "
+		             "(pin=%d empty=1)\n",
+		             reinterpret_cast<void*>(g_buildAddr),
+		             static_cast<int>(g_pinActive));
 		return true;
 	}
 
@@ -385,14 +291,5 @@ namespace ReconcilePin
 		g_origBuild = nullptr;
 		g_buildAddr = LM_ADDRESS_BAD;
 		g_buildSize = 0;
-
-		if (g_size && g_addr != LM_ADDRESS_BAD && g_tramp != LM_ADDRESS_BAD)
-		{
-			LM_UnhookCode(g_addr, g_tramp, g_size);
-		}
-		g_orig = nullptr;
-		g_addr = LM_ADDRESS_BAD;
-		g_tramp = LM_ADDRESS_BAD;
-		g_size = 0;
 	}
 }

@@ -2,53 +2,32 @@
 //
 // ReconcilePin — the downgrade-loop fix.
 //
-// Hooks CDepotDownloadMgr::EvaluateConfigChanges (entry VA 0xfe425a on build
-// cfe99f0c) — the post-commit reconcile that diffs an app's ACTIVE (installed)
-// depot config against its TARGET (appinfo) config and emits "config changed :
-// updated depots" / "Update Required".  It is invoked once per side; the ctx's
-// flag bit 0x8 marks the TARGET/appinfo side (the active call carries the
-// installed gid, the target call the public appinfo gid, as content_log's
-// "active: ... target: ..." lines show).
+// Hooks the target-vector builder call inside CDepotDownloadMgr::EvaluateConfigChanges
+// — the reconcile that diffs an app's installed depots (CAppUpdateInfo::m_vecInstalledDepots
+// at [ctx+0x108]) against its appinfo-derived TARGET depot vector built on the stack
+// ([rbp-0x110]) by CUserAppManager::BuildDepotDependency.
 //
-// The fix has TWO cooperating parts on the TARGET side. Managed size-zero
-// depots are removed wherever they appear; configured pins are applied to
-// every app that owns the depot, independently of the update-lock policy:
+// IMPORTANT: [ctx+0x108] is ALWAYS m_vecInstalledDepots (the ACTIVE/installed side
+// serialized to "InstalledDepots" in appmanifest_<appid>.acf). It must NEVER be
+// mutated here: rewriting it masks pending downgrades (making installed==target so
+// Steam skips the delta download) and flushes the pinned gid to appmanifest without
+// downloading the pinned build's files.
 //
-//  (1) ctx-vector patch: on the TARGET call (flags & 0x8), remove managed
-//      size-zero depots and rewrite remaining ManifestGids to configured pins
-//      in the ctx vector (CUtlVector, stride 0x20; ctx+0x78 on cfe99f0c,
-//      ctx+0x90 on the 2026-10 client — decoded at setup, see
-//      findCtxDepotVectorOffset).
+// Only EvaluateConfigChanges' own call to CUserAppManager::BuildDepotDependency is
+// redirected (`hkBuildTarget`), patching the local TARGET vector after it is filled:
+//  - Managed size-zero depots are dropped so post-commit reconcile matches the plan.
+//  - Configured app-scoped ManifestPins rewrite target gids + sizes to the pin.
 //
-//  (2) target-local patch: EvaluateConfigChanges also compares against an
-//      appinfo-derived TARGET CUtlVector built as a function LOCAL at
-//      -0x90(ebp).  For some apps the divergent (still-public) gid lives THERE,
-//      not in the ctx vector.  An entry hook can't reach a not-yet-built local, so
-//      this function's own call to the builder is redirected to a wrapper that
-//      patches the local after it is filled; the builder's other callers (the
-//      chunk-diff baseline) stay untouched.  The local is always the
-//      appinfo/desired side, so filtering and pinning it cannot hide ACTIVE
-//      state.
-//
-// Together: a size-zero depot removed from the final plan is also absent from
-// reconcile's desired set, preventing a zero-file update loop. A still-public
-// install (active=public != target=pin) triggers the one downgrade, and
-// afterwards (active=pin == target=pin) the reconcile finds
-// "no changes" -> the perpetual "Update Required" loop never starts.  Patching
-// the TARGET side in memory is downstream of appinfo, so an in-session
-// RequestAppInfoUpdate cannot defeat it (unlike the appinfo.vdf provision pin).
-// The active side is left untouched so a real pending downgrade is never masked.
-//
-// Calling convention (x86-64, 0x10b51b0 on beta 1793235415): (rdi = ctx,
-// rsi = CUser, edx = flag); the i386 build received its PIC anchor in EAX on
-// top of the same three stack arguments.  The x86-64 context keeps the flags at
-// +0x08, the app id at +0x0c and the depot vector at +0xc0 (decoded at setup).
+// Together: a still-public install (installed=public != target=pin) detects
+// "config changed : updated depots" and downloads the real delta to the pinned build;
+// after commit (installed=pin == target=pin) the reconcile sees no changes and the
+// perpetual "Update Required" loop never starts. Other callers of BuildDepotDependency
+// stay untouched.
 //
 // Gating: the empty-depot filter is always active and only recognizes depots
 // imported as managed. The gid rewrite acts for any configured app-scoped pin
 // and honours SLSSTEAM_RECONCILE_PIN. The separate locked-app policy in
-// shouldDisableUpdates controls update suppression, not this rewrite. Optional
-// per-call diagnostic logging is gated on SLSSTEAM_RECONCILE_TRACE.
+// shouldDisableUpdates controls update suppression, not this rewrite.
 
 #pragma once
 
