@@ -73,10 +73,9 @@ scripts/release.sh --version 2.9-lumen
 ```
 Equivalent to `scripts/build.sh --portable` followed by
 `scripts/package.sh`. The output is `dist/slsteam-moon-linux-<ver>.zip`
-plus its `.sha256` checksum. Both installers (`autofix.sh` and
-`luatools-moon/install.sh`) only pick an asset whose name ends in `-lumen.zip`
-and verify it against the checksum file, so `<ver>` must end in `-lumen` and
-both files are uploaded. Layout:
+plus its `.sha256` checksum. The installer (`luatools-moon/install.sh`) only
+picks an asset whose name ends in `-lumen.zip` and verifies it against the
+checksum file, so `<ver>` must end in `-lumen` and both files are uploaded. Layout:
 ```
 slsteam-moon-<ver>/
   bin/{SLSsteam.so, pattern-refresh}
