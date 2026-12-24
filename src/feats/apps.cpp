@@ -22,6 +22,10 @@
 #include "synthmark.hpp"
 #include "../utils/ManifestFetch.hpp"
 
+#include "base64/base64.hpp"
+
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
@@ -422,6 +426,53 @@ std::string Apps::makeLegacyCDKey(uint32_t accountId, uint32_t appId)
 	return key;
 }
 
+std::string Apps::makeLegacyProofOfPurchaseTicket(
+	const uint32_t accountId,
+	const uint32_t appId,
+	const uint8_t universe,
+	const uint16_t revision)
+{
+	// steamclient's GetLegacyCDKey validates extended/LegacyKeyProofOfPurchaseTicket
+	// entries by checking strlen > 99, Base64-decoding the first 8 chars into 6 bytes,
+	// requiring byte[0] == 1 (version), byte[1] == EUniverse, and little-endian
+	// uint16 at bytes[2..3] >= extended/ProofOfPurchaseTicketRevision.
+	// 78 raw bytes -> 104 Base64 chars (no padding, < 0x200 LegacyCDKeyRegistered_t::key).
+	constexpr std::size_t RAW_SIZE = 78;
+	std::array<char, RAW_SIZE> raw {};
+	raw[0] = static_cast<char>(1);
+	raw[1] = static_cast<char>(universe ? universe : 1);
+	raw[2] = static_cast<char>(revision & 0xffu);
+	raw[3] = static_cast<char>((revision >> 8) & 0xffu);
+
+	std::minstd_rand engine(accountId + appId);
+	for (std::size_t i = 4; i < RAW_SIZE; ++i)
+	{
+		raw[i] = static_cast<char>(engine() & 0xffu);
+	}
+
+	return base64::to_base64(std::string_view(raw.data(), raw.size()));
+}
+
+namespace
+{
+int readExtendedAppInt(const uint32_t appId, const char* key)
+{
+	if (g_pClientApps == nullptr)
+	{
+		return 0;
+	}
+
+	char buf[32] {};
+	const int32_t len = g_pClientApps->getAppData(appId, key, buf, sizeof(buf));
+	if (len <= 0)
+	{
+		return 0;
+	}
+	buf[sizeof(buf) - 1] = '\0';
+	return std::atoi(buf);
+}
+}
+
 void Apps::setLegacyCDKey(uint32_t appId, const char* currentKey)
 {
 	// Package 0 makes every managed app read as subscribed, so Steam's own
@@ -446,6 +497,18 @@ void Apps::setLegacyCDKey(uint32_t appId, const char* currentKey)
 	{
 		newKey = keys.at(appId);
 		LOG_DEBUG("Using key from config for %u\n", appId);
+	}
+	else if (readExtendedAppInt(appId, "extended/LegacyKeyProofOfPurchaseTicket") != 0)
+	{
+		const int rawRev = readExtendedAppInt(appId, "extended/ProofOfPurchaseTicketRevision");
+		const uint16_t revision = rawRev > 0
+			? static_cast<uint16_t>(std::min<int>(rawRev, 0xffff))
+			: static_cast<uint16_t>(1);
+		const uint8_t universe = static_cast<uint8_t>(
+			g_currentSteamId.universe() ? g_currentSteamId.universe() : 1);
+		newKey = makeLegacyProofOfPurchaseTicket(
+			g_currentSteamId.steamId.accountId, appId, universe, revision);
+		LOG_DEBUG("Generated proof-of-purchase ticket (rev %u) for %u\n", revision, appId);
 	}
 	else
 	{

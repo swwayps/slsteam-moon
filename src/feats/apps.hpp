@@ -33,6 +33,11 @@ namespace Apps
 	void setLegacyCDKey(uint32_t appId, const char* currentKey = nullptr);
 	// The generated key for an app without a configured one: 4 * 4 A-Z/0-9.
 	std::string makeLegacyCDKey(uint32_t accountId, uint32_t appId);
+	// Generated key for apps/DLCs with extended/LegacyKeyProofOfPurchaseTicket.
+	// Base64 of 78 bytes (104 chars, > 99): version=1, universe, little-endian
+	// uint16 revision >= ProofOfPurchaseTicketRevision, deterministic body.
+	std::string makeLegacyProofOfPurchaseTicket(
+		uint32_t accountId, uint32_t appId, uint8_t universe, uint16_t revision);
 	void getSubscribedApps(uint32_t* appList, uint32_t size, uint32_t& count);
 	void spawnGame(const GameId_t* gameId, std::string& cmd, std::string& cmdline);
 
