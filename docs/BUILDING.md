@@ -113,11 +113,6 @@ ldd bin/SLSsteam.so
 
 ## Troubleshooting
 
-**`wrong ELF class: ELFCLASS32`** — you're trying to inject into a
-64-bit Steam process. The Steam Linux client runs both `steam`
-(launcher, 64-bit) and `ubuntu12_32/steam` (real client, 32-bit).
-slsteam-moon only hooks the 32-bit client; `setup.sh` handles this.
-
 **`GLIBC_X.YZ not found` at Steam launch** — the binary was built on a
 newer system than the user's. Rebuild with `scripts/build.sh --portable`,
 or pick an older base image in `scripts/Dockerfile`.
