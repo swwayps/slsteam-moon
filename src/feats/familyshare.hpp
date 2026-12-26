@@ -9,6 +9,15 @@ namespace FamilyShare
 {
 inline constexpr std::uint32_t kServiceMethod = 146;
 inline constexpr std::uint32_t kSharedLibraryStopPlaying = 9406;
+// Account-level sign-out. When the single-copy lock resolves (or the borrowed
+// session collides with the lender's), the CM servers push:
+//   757 k_EMsgClientLoggedOff  reason "Logged In Elsewhere" -> client
+//       AsyncDisconnects -> "This account logged in on another computer".
+//   706 k_EMsgClientLogOff     server-initiated forced logoff.
+// Choking both keeps the account connected through the family lock instead of
+// bouncing it off the CM session.
+inline constexpr std::uint32_t kClientLoggedOff = 757;
+inline constexpr std::uint32_t kClientLogOff = 706;
 inline constexpr std::string_view kNotifyRunningApps =
 	"FamilyGroupsClient.NotifyRunningApps#1";
 inline constexpr std::string_view kNotifyGroupChanged =
@@ -38,13 +47,11 @@ inline bool shouldBlock(
 	if (!enabled)
 		return false;
 
-	// k_EMsgClientSharedLibraryStopPlaying (EMsg 9406) is the server's
-	// "stop playing this borrowed title" push. The client handler counts
-	// down seconds_left and then soft-kills the running game process
-	// (LCT 3 -> 0, process exit -1). This is the actual kill; dropping the
-	// packet before Steam's dispatch is what keeps both family members in
-	// the same game.
-	if (protobufType == kSharedLibraryStopPlaying)
+	// 9406: the server's "stop playing this borrowed title" push (game
+	// soft-kill). 757/706: the account sign-out. All dropped before dispatch.
+	if (protobufType == kSharedLibraryStopPlaying
+	    || protobufType == kClientLoggedOff
+	    || protobufType == kClientLogOff)
 		return true;
 
 	return protobufType == kServiceMethod
@@ -54,14 +61,16 @@ inline bool shouldBlock(
 
 // The CM receive hook's decision for one protobuf packet. Every CM packet
 // passes here; service-method frames get their header parsed for the job
-// name, the 9406 stop-playing frame is decided from its type alone.
+// name, the rest are decided from their type alone.
 inline bool shouldChoke(bool enabled, const CNetPacket& packet)
 {
 	const std::uint32_t type = packet.getProtoBufType();
 	if (!enabled)
 		return false;
 
-	if (type == kSharedLibraryStopPlaying)
+	if (type == kSharedLibraryStopPlaying
+	    || type == kClientLoggedOff
+	    || type == kClientLogOff)
 		return true;
 
 	if (type != kServiceMethod)

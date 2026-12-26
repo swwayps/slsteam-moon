@@ -51,6 +51,10 @@ namespace
 	std::mutex g_ownedMutex;
 	std::unordered_map<uint32_t, PackageRecord> g_packages;
 	std::unordered_set<uint32_t> g_licenses;
+	// package -> raw license flags, and app -> covering package ids. Used to
+	// detect Steam's family-shared license flag (0x4000) on pooled copies.
+	std::unordered_map<uint32_t, uint32_t> g_licenseFlags;
+	std::unordered_map<uint32_t, std::vector<uint32_t>> g_appPackages;
 	std::unordered_set<uint32_t> g_ownedDepots;
 	std::unordered_map<uint32_t, Wanted> g_seenDepots;
 	RefusalMemory g_refusals;
@@ -591,12 +595,16 @@ void onLicenseList(const CMsgClientLicenseList* message)
 {
 	if (!message) return;
 	std::unordered_set<uint32_t> licenses;
+	std::unordered_map<uint32_t, uint32_t> licenseFlags;
 	if ((!message->has_eresult() || message->eresult() == 1) &&
 	    message->licenses_size() <= 100000)
 	{
 		for (const auto& license : message->licenses())
 			if (license.has_package_id() && license.package_id())
+			{
 				licenses.insert(license.package_id());
+				licenseFlags[license.package_id()] = license.flags();
+			}
 	}
 	std::vector<std::pair<uint32_t, uint32_t>> licensedApps;
 	std::size_t resolvedPackages = 0;
@@ -607,8 +615,32 @@ void onLicenseList(const CMsgClientLicenseList* message)
 		std::lock_guard lock(g_ownedMutex);
 		const bool newSession = !g_licenseReady;
 		g_licenses = std::move(licenses);
+		g_licenseFlags = std::move(licenseFlags);
 		g_licenseReady = !message->has_eresult() || message->eresult() == 1;
 		resolvedPackages = rebuildOwnedLocked(licensedApps);
+
+		// app -> covering packages, for family-shared license flag detection.
+		g_appPackages.clear();
+		for (const auto& [packageId, appId] : licensedApps)
+			g_appPackages[appId].push_back(packageId);
+
+		if (g_config.extendedLogging.get())
+		{
+			// One-shot verification of the family-shared flag bit (0x4000):
+			// dump every license covering known family-pool apps.
+			for (uint32_t probeApp : {4150720u, 1229490u, 883710u, 541570u, 1778820u, 730u})
+			{
+				auto pit = g_appPackages.find(probeApp);
+				if (pit == g_appPackages.end()) continue;
+				for (uint32_t pkg : pit->second)
+				{
+					const uint32_t fl = g_licenseFlags.count(pkg) ? g_licenseFlags.at(pkg) : 0u;
+					g_pLog->info("FamilyFlag probe: app=%u package=%u flags=0x%x fambit=%d\n",
+					             probeApp, pkg, fl, (fl & 0x4000) ? 1 : 0);
+				}
+			}
+		}
+
 		++g_generation;
 		g_sessionAlive->store(false, std::memory_order_release);
 		g_sessionAlive = std::make_shared<std::atomic<bool>>(g_licenseReady);
@@ -632,6 +664,8 @@ void onLoggedOff()
 		std::lock_guard lock(g_ownedMutex);
 		g_licenseReady = false;
 		g_licenses.clear();
+		g_licenseFlags.clear();
+		g_appPackages.clear();
 		g_ownedDepots.clear();
 		g_seenDepots.clear();
 		g_refusals.clear();
@@ -703,5 +737,24 @@ void stop()
 		lock.unlock();
 		g_worker.join();
 	}
+}
+
+bool appHasFamilySharedLicense(uint32_t appId)
+{
+	std::lock_guard lock(g_ownedMutex);
+	auto it = g_appPackages.find(appId);
+	if (it == g_appPackages.end())
+	{
+		return false;
+	}
+	for (uint32_t pkg : it->second)
+	{
+		auto fit = g_licenseFlags.find(pkg);
+		if (fit != g_licenseFlags.end() && (fit->second & 0x4000))
+		{
+			return true;
+		}
+	}
+	return false;
 }
 }

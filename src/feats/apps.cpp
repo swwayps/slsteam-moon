@@ -18,6 +18,7 @@
 #include "appinfo_vdf.hpp"
 #include "appinfostate.hpp"
 #include "fakeappid.hpp"
+#include "manifestdonor.hpp"
 #include "pics.hpp"
 #include "synthmark.hpp"
 #include "../utils/ManifestFetch.hpp"
@@ -345,13 +346,36 @@ bool Apps::checkAppOwnership(uint32_t appId, AppOwnershipInfo_t* pInfo)
 	{
 		return false;
 	}
+
+	const bool added = g_config.isAddedAppId(appId);
+	const bool famBypass = g_config.disableFamilyLock.get();
+
 	// Only LuaTools-managed apps are unlocked; everything else keeps Steam's
-	// answer untouched.
-	if (!g_config.isAddedAppId(appId))
+	// answer untouched — except under the family bypass, where a borrowed /
+	// family-shared title is forced to native ownership even when it isn't a
+	// managed app (DBD, Sally Face, ...). Without this, the server's license
+	// strip after the lock timer flips the borrower to not-owned and the
+	// game's steamapi connection drops ("no connection to Steam servers").
+	if (!added && !famBypass)
 	{
 		return false;
 	}
-	if (StatsPolicy::hasNativeLicense(appId))
+
+	if (!added)
+	{
+		const uint32_t self = g_currentSteamId.accountId();
+		const bool familyShared =
+			pInfo->familyShared ||
+			(pInfo->owner != 0 && pInfo->owner != self) ||
+			ManifestDonor::appHasFamilySharedLicense(appId);
+		if (!familyShared)
+		{
+			// Private or genuinely unowned: keep Steam's real answer.
+			return false;
+		}
+	}
+
+	if (added && StatsPolicy::hasNativeLicense(appId))
 	{
 		return false;
 	}
@@ -731,6 +755,16 @@ static bool isFamilySharedApp(
 		return true;
 	}
 
+	// Owner's own pooled copy: CheckAppOwnership reports owner == self with the
+	// borrowed byte clear, but the license carries Steam's family-shared flag
+	// (0x4000). Hiding these sessions too makes the CM servers blind to the
+	// whole family pool, so the single-copy lock timer never starts — even if
+	// the other member runs a vanilla client.
+	if (ManifestDonor::appHasFamilySharedLicense(appId))
+	{
+		return true;
+	}
+
 	if (!usr)
 	{
 		return false;
@@ -765,10 +799,15 @@ void Apps::sendGamesPlayed(CNetPacket* pkt)
 
 	auto titles = g_config.gameTitles.get();
 	const bool famBypass = g_config.disableFamilyLock.get();
+	const uint32_t localAccountId = g_currentSteamId.accountId();
 	CUser* usr = getLocalUser();
 
-	// Iterate backward so removing unmasked Family-Shared entries does not skip items.
-	for (int i = msg.games_played_size() - 1; i >= 0; i--)
+	// Report mode: every session stays in the packet (no hiding) so the client
+	// shows in-game and the SteamNetworking/matchmaking session establishes —
+	// coop needs both members visible to each other. Family-shared/borrowed
+	// titles are presented as native owners; the incoming 9406/146 recv choke
+	// is what neutralizes the single-copy lock kick, not presence hiding.
+	for (int i = 0; i < msg.games_played_size(); i++)
 	{
 		auto game = msg.mutable_games_played(i);
 		if (!game->game_id())
@@ -787,14 +826,28 @@ void Apps::sendGamesPlayed(CNetPacket* pkt)
 
 		const uint32_t fakeAppId = FakeAppIds::getFakeAppId(gameId);
 
-		// Omit unmasked Family-Shared apps so Valve's CM server never sees a
-		// shared session conflict and starts its 180s kick timer.
+		// Masked games run under their fake AppId (setAppIdForCurrentPipe), so
+		// report that AppId in GamesPlayed as well. The CM servers then never
+		// correlate this session with the real shared license — no family-lock
+		// borrower sign-out, no recurring CM connection closes. Both family
+		// members set the same FamilyShareFakeAppId, so matchmaking/p2p still
+		// see a matching AppId on both sides and invites work.
+		if (fakeAppId && static_cast<uint64_t>(fakeAppId) != gameId)
+		{
+			g_pLog->debugOnce("GamesPlayed %lu -> fake AppId %u (family mask)\n",
+			                  gameId, fakeAppId);
+			game->set_game_id(fakeAppId);
+		}
+
 		if (famBypass && !fakeAppId &&
 		    isFamilySharedApp(usr, static_cast<uint32_t>(gameId), game->owner_id()))
 		{
-			LOG_DEBUG("Hiding unmasked Family-Shared app %lu from CMsgClientGamesPlayed\n", gameId);
-			msg.mutable_games_played()->DeleteSubrange(i, 1);
-			continue;
+			if (!game->has_owner_id() || game->owner_id() != localAccountId)
+			{
+				g_pLog->debugOnce("Reporting family-shared app %lu as native owner (owner %u -> %u)\n",
+				                  gameId, game->owner_id(), localAccountId);
+				game->set_owner_id(localAccountId);
+			}
 		}
 
 		if (titles.contains(gameId))
@@ -943,11 +996,13 @@ void Apps::sendMsg(CNetPacket *pkt)
 }
 
 /*
- * Drop an outbound CM frame before Steam sends it (SLSsteam PR #175).
- * Rich Presence uploads for family-shared apps leak the borrowed session to
- * the CM servers even when the GamesPlayed entry is hidden, and the server
- * answers with the 180s family-lock timer: game terminated, client signed out
- * with "This account logged in on another computer" every 3-5 minutes.
+ * Send-side drop for outbound CM frames. Report mode keeps everything: the
+ * session, the in-game status and the RichPresence upload all go through so
+ * both family members see each other in-game and their SteamNetworking /
+ * matchmaking / p2p sessions establish (coop off one license). The single-copy
+ * lock kick is neutralized on the recv side instead — EMsg 9406
+ * (SharedLibraryStopPlaying) and the 146 FamilyGroups pushes are choked before
+ * Steam dispatches them, so the timer's soft-kill never lands.
  */
 bool Apps::shouldChokeSendPacket(const CNetPacket* pkt)
 {
@@ -961,32 +1016,9 @@ bool Apps::shouldChokeSendPacket(const CNetPacket* pkt)
 		return false;
 	}
 
-	if (pkt->getProtoBufType() != k_EMsgClientRichPresenceUpload)
-	{
-		return false;
-	}
-
-	CMsgProtoBufHeader header;
-	if (!pkt->deserializeHeader(header))
-	{
-		return false;
-	}
-
-	if (!header.has_routing_appid() || !header.routing_appid())
-	{
-		return false;
-	}
-
-	const uint32_t routingAppId = header.routing_appid();
-	// Masked apps present under their fake AppId; the server never correlates
-	// them with the real shared license.
-	if (FakeAppIds::getFakeAppId(routingAppId))
-	{
-		return false;
-	}
-
-	CUser* usr = getLocalUser();
-	return isFamilySharedApp(usr, routingAppId, 0);
+	// Report mode: no outbound frames dropped. RichPresenceUpload (7501) and
+	// GamesPlayed (742/5410) all reach the CM servers.
+	return false;
 }
 
 void Apps::setConfigStoreString(const char* key, const char* value)
