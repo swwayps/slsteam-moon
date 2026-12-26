@@ -18,6 +18,7 @@
 #include "appinfo_vdf.hpp"
 #include "appinfostate.hpp"
 #include "fakeappid.hpp"
+#include "manifestdonor.hpp"
 #include "pics.hpp"
 #include "synthmark.hpp"
 #include "../utils/ManifestFetch.hpp"
@@ -230,6 +231,20 @@ bool Apps::unlockApp(uint32_t appId, AppOwnershipInfo_t* info, const CSteamId& o
 		info->realOwner = 0;
 		info->familyShared = info->owner != g_currentSteamId.accountId();
 	}
+	else if (g_config.disableFamilyLock.get())
+	{
+		// Family bypass: present the borrowed title as natively owned. The
+		// client then skips the borrowed-app flow entirely — no free-license
+		// request under the lender's package, no running-apps reconciliation
+		// against the lender, and the server sees a native-owner session in
+		// GamesPlayed instead of a borrower one. Combined with the incoming
+		// 9406/NotifyRunningApps chokes this is what lets two family members
+		// sit in the same game at once.
+		g_pLog->once("Taking ownership of family shared title %u (family lock disabled)\n", appId);
+		info->owner = g_currentSteamId.accountId();
+		info->realOwner = 0;
+		info->familyShared = false;
+	}
 	else
 	{
 		g_pLog->once("Not taking ownership of %u since it's a family shared title\n", appId);
@@ -331,13 +346,36 @@ bool Apps::checkAppOwnership(uint32_t appId, AppOwnershipInfo_t* pInfo)
 	{
 		return false;
 	}
+
+	const bool added = g_config.isAddedAppId(appId);
+	const bool famBypass = g_config.disableFamilyLock.get();
+
 	// Only LuaTools-managed apps are unlocked; everything else keeps Steam's
-	// answer untouched.
-	if (!g_config.isAddedAppId(appId))
+	// answer untouched — except under the family bypass, where a borrowed /
+	// family-shared title is forced to native ownership even when it isn't a
+	// managed app (DBD, Sally Face, ...). Without this, the server's license
+	// strip after the lock timer flips the borrower to not-owned and the
+	// game's steamapi connection drops ("no connection to Steam servers").
+	if (!added && !famBypass)
 	{
 		return false;
 	}
-	if (StatsPolicy::hasNativeLicense(appId))
+
+	if (!added)
+	{
+		const uint32_t self = g_currentSteamId.accountId();
+		const bool familyShared =
+			pInfo->familyShared ||
+			(pInfo->owner != 0 && pInfo->owner != self) ||
+			ManifestDonor::appHasFamilySharedLicense(appId);
+		if (!familyShared)
+		{
+			// Private or genuinely unowned: keep Steam's real answer.
+			return false;
+		}
+	}
+
+	if (added && StatsPolicy::hasNativeLicense(appId))
 	{
 		return false;
 	}
@@ -690,12 +728,85 @@ bool Apps::shouldDisableUpdates(uint32_t appId)
 	return atPinned;
 }
 
+/*
+ * True when the app is being used through Family Sharing (legacy or New Steam
+ * Families / FamilyGroups) without a directly owned license. SLSsteam PR #175:
+ * forwarding such a borrowed session to the CM servers makes Valve start the
+ * 180s family-lock timer, which terminates the game and disconnects the client
+ * with "This account logged in on another computer" every 3-5 minutes.
+ *
+ * New Steam Families reports borrowed apps as self-owned in CheckAppOwnership
+ * (owner == self), but the 0x35 "borrowed" byte is still set (PR #188), and the
+ * GamesPlayed packet carries the lender as owner_id for borrowed sessions.
+ */
+static bool isFamilySharedApp(
+	CUser* usr, const uint32_t appId, const uint32_t packetOwnerId = 0)
+{
+	if (!appId)
+	{
+		return false;
+	}
+
+	const bool hasSelf = g_currentSteamId.isSet();
+	const uint32_t selfAccountId = g_currentSteamId.accountId();
+
+	if (packetOwnerId && hasSelf && packetOwnerId != selfAccountId)
+	{
+		return true;
+	}
+
+	// Owner's own pooled copy: CheckAppOwnership reports owner == self with the
+	// borrowed byte clear, but the license carries Steam's family-shared flag
+	// (0x4000). Hiding these sessions too makes the CM servers blind to the
+	// whole family pool, so the single-copy lock timer never starts — even if
+	// the other member runs a vanilla client.
+	if (ManifestDonor::appHasFamilySharedLicense(appId))
+	{
+		return true;
+	}
+
+	if (!usr)
+	{
+		return false;
+	}
+
+	AppOwnershipInfo_t info {};
+	// Raw trampoline answer: not moon's mutated ownership state.
+	if (!usr->checkAppOwnership(appId, &info))
+	{
+		return false;
+	}
+
+	// Legacy Family Sharing: Steam directly flags the ownership info.
+	if (info.familyShared)
+	{
+		return true;
+	}
+
+	if (info.owner && hasSelf && info.owner != selfAccountId)
+	{
+		return true;
+	}
+
+	// New Steam Families: owner == self and the legacy flag cleared, but the
+	// borrowed byte (0x35, surfaced as familyShared by the SDK struct) is set.
+	return usr->isFamilyShared(appId);
+}
+
 void Apps::sendGamesPlayed(CNetPacket* pkt)
 {
 	auto msg = pkt->deserializeBody<CMsgClientGamesPlayed>();
 
 	auto titles = g_config.gameTitles.get();
+	const bool famBypass = g_config.disableFamilyLock.get();
+	const uint32_t localAccountId = g_currentSteamId.accountId();
+	CUser* usr = getLocalUser();
 
+	// Report mode: every session stays in the packet (no hiding) so the client
+	// shows in-game and the SteamNetworking/matchmaking session establishes —
+	// coop needs both members visible to each other. Family-shared/borrowed
+	// titles are presented as native owners; the incoming 9406/146 recv choke
+	// is what neutralizes the single-copy lock kick, not presence hiding.
 	for (int i = 0; i < msg.games_played_size(); i++)
 	{
 		auto game = msg.mutable_games_played(i);
@@ -713,12 +824,38 @@ void Apps::sendGamesPlayed(CNetPacket* pkt)
 			continue;
 		}
 
+		const uint32_t fakeAppId = FakeAppIds::getFakeAppId(gameId);
+
+		// Masked games run under their fake AppId (setAppIdForCurrentPipe), so
+		// report that AppId in GamesPlayed as well. The CM servers then never
+		// correlate this session with the real shared license — no family-lock
+		// borrower sign-out, no recurring CM connection closes. Both family
+		// members set the same FamilyShareFakeAppId, so matchmaking/p2p still
+		// see a matching AppId on both sides and invites work.
+		if (fakeAppId && static_cast<uint64_t>(fakeAppId) != gameId)
+		{
+			g_pLog->debugOnce("GamesPlayed %lu -> fake AppId %u (family mask)\n",
+			                  gameId, fakeAppId);
+			game->set_game_id(fakeAppId);
+		}
+
+		if (famBypass && !fakeAppId &&
+		    isFamilySharedApp(usr, static_cast<uint32_t>(gameId), game->owner_id()))
+		{
+			if (!game->has_owner_id() || game->owner_id() != localAccountId)
+			{
+				g_pLog->debugOnce("Reporting family-shared app %lu as native owner (owner %u -> %u)\n",
+				                  gameId, game->owner_id(), localAccountId);
+				game->set_owner_id(localAccountId);
+			}
+		}
+
 		if (titles.contains(gameId))
 		{
 			game->set_game_extra_info(titles[gameId]);
 		}
 		//This probably belongs into FakeAppIds, but the GameTitles does not so it stays here
-		else if (FakeAppIds::getFakeAppId(gameId))
+		else if (fakeAppId)
 		{
 			char name[256] {}; //No clue how long titles can get
 			int len = 0;
@@ -856,6 +993,32 @@ void Apps::sendMsg(CNetPacket *pkt)
 		default:
 			break;
 	}
+}
+
+/*
+ * Send-side drop for outbound CM frames. Report mode keeps everything: the
+ * session, the in-game status and the RichPresence upload all go through so
+ * both family members see each other in-game and their SteamNetworking /
+ * matchmaking / p2p sessions establish (coop off one license). The single-copy
+ * lock kick is neutralized on the recv side instead — EMsg 9406
+ * (SharedLibraryStopPlaying) and the 146 FamilyGroups pushes are choked before
+ * Steam dispatches them, so the timer's soft-kill never lands.
+ */
+bool Apps::shouldChokeSendPacket(const CNetPacket* pkt)
+{
+	if (!pkt || !pkt->isValid() || !pkt->isProtoBuf())
+	{
+		return false;
+	}
+
+	if (!g_config.disableFamilyLock.get())
+	{
+		return false;
+	}
+
+	// Report mode: no outbound frames dropped. RichPresenceUpload (7501) and
+	// GamesPlayed (742/5410) all reach the CM servers.
+	return false;
 }
 
 void Apps::setConfigStoreString(const char* key, const char* value)

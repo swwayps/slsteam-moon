@@ -790,6 +790,9 @@ bool Patterns::init()
 	CDepotDownloadMgr::OnChunkUnpackedStack.optional = true;
 	CDepotDownloadMgr::OnChunkUnpackedReg.optional = true;
 	TraceIPC.optional = true;
+	CClientConnection::ReconnectDelayImul.optional = true;
+	CClientConnection::ConnStateHandler.optional = true;
+	CClientConnection::StartAutoReconnectEntry.optional = true;
 	ParentalSignatureCheck.optional = true;
 	ParentalSettingsReceived.optional = true;
 	SteamUI::AppControllerRunFrame.optional = true;
@@ -1237,6 +1240,53 @@ namespace Patterns
 		{
 			"CDepotDownloadMgr::BYldRequestDepotManifest",
 			"41 57 48 8D 41 FF 41 89 D7 41 56 41 55 41 54 4D 89 C4 55 48 89 CD 53 48 89 FB 48 81 EC ? ? 00 00 48 83 F8 FD",
+			SigFollowMode::None
+		};
+	}
+
+	namespace CClientConnection
+	{
+		// CClientConnection::StartAutoReconnect delay computation
+		// (steamclient.so x86-64, buildid 8561ad9b...): the borrower's
+		// reconnect backoff after the CM force-closes the shared-license
+		// session. One match:
+		//   cvttss2si  xmm0, eax        trunc(WeakRandomFloat * base) -> seconds
+		//   movslq    eax, rbp
+		//   imul      rbp, rbp, 1000000 seconds -> microseconds
+		//   test      rbp, rbp
+		// ReconnectClamp rewrites the imul multiplier to 1 so the timer
+		// fires immediately instead of after the observed 7-10s backoff.
+		Pattern_t ReconnectDelayImul
+		{
+			"CClientConnection::ReconnectDelayImul",
+			"F3 0F 2C C0 48 63 E8 48 69 ED 40 42 0F 00 48 85 ED",
+			SigFollowMode::None
+		};
+
+		// CClientConnection connection-state handler (steamclient.so x86-64).
+		// Entry: push rbp/mov rsp,rbp; push r15..rbx; mov rdi,rbx; sub rsp,0x198;
+		// cmp esi,0x25. esi==0x25 is the connect/logon transition; every other
+		// event (remote CM close, socket error, logoff) runs the disconnect
+		// family: sets state member 0xc80 to 3, logs the reason, fires
+		// SteamServersDisconnected_t into the game's steamapi pipe, and
+		// schedules the reconnect backoff. CloseSwallow skips the whole
+		// disconnect family so the game pipe never sees the borrower's CM
+		// force-close, and rebuilds the CM socket via StartAutoReconnect.
+		Pattern_t ConnStateHandler
+		{
+			"CClientConnection::ConnStateHandler",
+			"55 48 89 E5 41 57 41 56 41 55 41 54 53 48 89 FB 48 81 EC 98 01 00 00 83 FE 25",
+			SigFollowMode::None
+		};
+
+		// CClientConnection::StartAutoReconnect entry (one match): pushes
+		// r13/r12/rbp/rbx, mov rdi,rbx, sub rsp,0x138, reads 0x604. Called
+		// directly by CloseSwallow on the disconnect family; the imul clamp
+		// (ReconnectDelayImul) makes its timer fire immediately.
+		Pattern_t StartAutoReconnectEntry
+		{
+			"CClientConnection::StartAutoReconnect",
+			"41 55 41 54 55 53 48 89 FB 48 81 EC 38 01 00 00 8B 8F 04 06 00 00",
 			SigFollowMode::None
 		};
 	}

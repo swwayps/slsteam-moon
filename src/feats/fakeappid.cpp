@@ -23,10 +23,38 @@ AppId_t FakeAppIds::getFakeAppId(const AppId_t appId)
 	{
 		return fakeAppIds[appId];
 	}
-	else if (fakeAppIds.contains(0))
+
+	const bool hasWildcard = fakeAppIds.contains(0);
+	const uint32_t familyShareAppId = g_config.familyShareFakeAppId.get();
+	if (!hasWildcard && !familyShareAppId)
 	{
-		CUser* user = getLocalUser();
-		if (user != nullptr && !user->isSubscribed(appId))
+		return 0;
+	}
+
+	CUser* user = getLocalUser();
+	if (user == nullptr)
+	{
+		return 0;
+	}
+
+	if (!user->isSubscribed(appId))
+	{
+		return hasWildcard ? fakeAppIds[0] : 0;
+	}
+
+	// Family shared apps are reported as owned, but their single license is
+	// also used by the sharing account. Mask them too so the license-reuse
+	// workaround actually applies (SLSsteam PR #188). When both family members
+	// use the same FamilyShareFakeAppId, Steam matchmaking/networking see a
+	// matching AppId on both sides and invites work while the license is in use.
+	if (user->isFamilyShared(appId))
+	{
+		if (familyShareAppId)
+		{
+			return familyShareAppId;
+		}
+
+		if (hasWildcard)
 		{
 			return fakeAppIds[0];
 		}

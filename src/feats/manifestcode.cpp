@@ -608,10 +608,13 @@ bool hkBBuildAndAsyncSendFrame(void* pConnection,
 	std::vector<uint8_t> replacement;
 	uint8_t* sendData = pubData;
 	uint32_t sendSize = cubData;
+	bool dropped = false;
 	try
 	{
 		prepareSendFrame(pConnection, eOpCode, pubData, cubData, packet, replacement,
 		                 sendData, sendSize);
+		dropped = packet.isValid() && packet.isProtoBuf() &&
+		          Apps::shouldChokeSendPacket(&packet);
 	}
 	catch (...)
 	{
@@ -619,6 +622,15 @@ bool hkBBuildAndAsyncSendFrame(void* pConnection,
 		noteHookFailure(noted, "BBuildAndAsyncSendFrame");
 		sendData = pubData;
 		sendSize = cubData;
+	}
+	if (dropped)
+	{
+		// Family-shared Rich Presence: never reaches the CM servers, so the
+		// 180s family-lock timer never starts for this session.
+		g_pLog->debug("Choking outbound family-shared frame (proto type %u)\n",
+		              packet.getProtoBufType());
+		if (packet.body()) packet.free();
+		return true;
 	}
 	const bool success = Hooks::CWebSocketConnection_BBuildAndAsyncSendFrame.tramp.fn(
 	    pConnection, eOpCode, sendData, sendSize);

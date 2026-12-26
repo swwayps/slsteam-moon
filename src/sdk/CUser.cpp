@@ -6,6 +6,7 @@
 #include "IClientUser.hpp"
 
 #include "../hooks.hpp"
+#include "../globals.hpp"
 #include "../patterns.hpp"
 
 #include "libmem/libmem.h"
@@ -48,6 +49,28 @@ bool CUser::isSubscribed(const AppId_t appId)
 	}
 
 	return info.ownsLicense && !info.licenseExpired;
+}
+
+bool CUser::isFamilyShared(const AppId_t appId)
+{
+	AppOwnershipInfo_t info {};
+	if (!checkAppOwnership(appId, &info))
+	{
+		return false;
+	}
+
+	// 0x35 is the legacy "borrowed" byte. New Steam Families (FamilyGroups)
+	// set it even when CheckAppOwnership otherwise reports the app as
+	// self-owned (owner == self), so this is the reliable borrowed marker
+	// (SLSsteam PR #188). A non-self owner is the legacy Family Sharing
+	// signal.
+	if (info.familyShared)
+	{
+		return true;
+	}
+
+	return info.owner != 0 && g_currentSteamId.isSet() &&
+	    info.owner != g_currentSteamId.accountId();
 }
 
 void CUser::postCallback(const ECallbackType type, void* pCallback, const uint32_t callbackSize)

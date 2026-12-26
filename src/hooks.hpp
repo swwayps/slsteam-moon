@@ -109,6 +109,8 @@ namespace Hooks
 {
 	typedef void(*TraceIPC_t)(const char*, const char*);
 
+	typedef void(*ConnStateHandler_t)(void*, int);
+
 
 
 	typedef void(*CCMInterface_RecvPkt_t)(void*, CNetPacket*);
@@ -145,6 +147,8 @@ namespace Hooks
 	typedef bool(*CDepotDownloadMgr_BYldRequestDepotManifest_t)(void*, uint32_t, uint32_t, uint64_t, const char*, void*);
 
 	extern DetourHook<TraceIPC_t> TraceIPC;
+
+	extern DetourHook<ConnStateHandler_t> ConnStateHandler;
 
 
 	extern DetourHook<CCMInterface_RecvPkt_t> CCMInterface_RecvPkt;
