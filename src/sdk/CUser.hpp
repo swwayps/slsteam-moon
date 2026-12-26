@@ -68,6 +68,7 @@ public:
 	IClientApps* getClientApps();
 	IClientUser* getClientUser();
 	bool checkAppOwnership(uint32_t appId, AppOwnershipInfo_t* pInfo);
+	bool isFamilyShared(uint32_t appId);
 	bool isSubscribed(uint32_t appId);
 
 	void postCallback(ECallbackType type, void* pCallback, uint32_t callbackSize);

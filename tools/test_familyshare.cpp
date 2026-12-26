@@ -38,6 +38,10 @@ constexpr std::uint32_t kServiceMethod = 146;
 constexpr std::uint32_t kSharedLibraryStopPlaying = 9406;
 constexpr std::string_view kNotifyRunningApps =
 	"FamilyGroupsClient.NotifyRunningApps#1";
+constexpr std::string_view kNotifyGroupChanged =
+	"FamilyGroupsClient.NotifyGroupChanged#1";
+constexpr std::string_view kNotifyGroupStatus =
+	"FamilyGroupsClient.NotifyGroupStatus#1";
 
 int failures = 0;
 unsigned int freeCalls = 0;
@@ -91,17 +95,26 @@ LogLevel CLog::getMinLevel() { return LogLevel::None; }
 int main()
 {
 	expect(
-		!blocks(true, kSharedLibraryStopPlaying, false, {}),
-		"enabled policy forwards SharedLibraryStopPlaying");
+		blocks(true, kSharedLibraryStopPlaying, false, {}),
+		"enabled policy blocks SharedLibraryStopPlaying (the actual kill)");
 	expect(
 		blocks(true, kServiceMethod, true, kNotifyRunningApps),
 		"enabled policy blocks the FamilyGroups running-app service method");
+	expect(
+		blocks(true, kServiceMethod, true, kNotifyGroupChanged),
+		"enabled policy blocks the FamilyGroups group-changed service method");
+	expect(
+		blocks(true, kServiceMethod, true, kNotifyGroupStatus),
+		"enabled policy blocks the FamilyGroups group-status service method");
 	expect(
 		!blocks(false, kSharedLibraryStopPlaying, false, {}),
 		"disabled policy forwards SharedLibraryStopPlaying");
 	expect(
 		!blocks(false, kServiceMethod, true, kNotifyRunningApps),
 		"disabled policy forwards the FamilyGroups running-app service method");
+	expect(
+		!blocks(false, kServiceMethod, true, kNotifyGroupChanged),
+		"disabled policy forwards the FamilyGroups group-changed service method");
 	expect(
 		!blocks(true, kServiceMethod, false, kNotifyRunningApps),
 		"service method without a target job name forwards");
@@ -122,14 +135,17 @@ int main()
 		"invalid packet facts forward");
 
 	bool repeatedBlock = true;
+	bool repeatedStopBlock = true;
 	bool repeatedForward = true;
 	for (unsigned int decision = 0; decision < 100; ++decision)
 	{
 		repeatedBlock &= blocks(true, kServiceMethod, true, kNotifyRunningApps);
-		repeatedForward &= !blocks(true, kSharedLibraryStopPlaying, false, {});
+		repeatedStopBlock &= blocks(true, kSharedLibraryStopPlaying, false, {});
+		repeatedForward &= !blocks(true, 742, false, {});
 	}
 	expect(repeatedBlock, "repeated running-app service decisions remain blocked");
-	expect(repeatedForward, "repeated SharedLibraryStopPlaying decisions remain forwarded");
+	expect(repeatedStopBlock, "repeated SharedLibraryStopPlaying decisions remain blocked");
+	expect(repeatedForward, "repeated unrelated decisions remain forwarded");
 
 	CMsgProtoBufHeader sourceHeader;
 	sourceHeader.set_target_job_name(std::string(kNotifyRunningApps));
@@ -176,8 +192,8 @@ int main()
 	g_countAllocations = true;
 	const bool stopChoked = FamilyShare::shouldChoke(true, validPacket);
 	g_countAllocations = false;
-	expect(!stopChoked && g_allocations == 0,
-	       "SharedLibraryStopPlaying is forwarded without parsing its header");
+	expect(stopChoked && g_allocations == 0,
+	       "SharedLibraryStopPlaying is choked without parsing its header");
 	validBody->type = CNetPacket::PROTOBUF_TYPE_MASK | kServiceMethod;
 
 	CNetPacket nullPacket{};

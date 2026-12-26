@@ -26,7 +26,7 @@ static const char* defaultConfig = R"SLSCFG(#Example AppIds Config for those not
 #Disables Family Share license locking for self. This only disables the client side lock
 #You will still get kicked if you do not use something like FakeAppIds when a license is in use
 #by someone else
-DisableFamilyShareLock: no
+DisableFamilyShareLock: yes
 
 #Locally unlocks Steam areas restricted by parental controls. Requires restart.
 DisableParentalRestrictions: no
@@ -62,11 +62,19 @@ CDKeys:
 FakeOffline:
 
 #Change AppIds of games to enable networking features
-#Use 0 as a key to set for all unowned Apps
+#Use 0 as a key to set for all unowned and family shared Apps
+#Masking family shared AppIds this way avoids the license lock kick when the license
+#is already in use by someone else
 #Do not run multiple apps under the same AppId simultaneously! It's possible but
 #will most likely cause undefined behaviour
 #The last app you launched will be used as the real appId
 FakeAppIds:
+
+#AppId to mask every family shared game with (0 disables this)
+#Both family members need the same value here so Steam matchmaking/networking use a
+#matching AppId on both sides and invites work while the shared license is in use
+#Explicit FakeAppIds entries take priority over this setting
+FamilyShareFakeAppId: 0
 
 #Override Depot manifest IDs
 #Use this to download older game versions or to lock a game to a specific version

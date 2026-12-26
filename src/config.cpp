@@ -539,7 +539,12 @@ bool CConfig::loadSettings()
 
 	__loadErrors = std::string("");
 
-	disableFamilyLock = getSetting<bool>(node, "DisableFamilyShareLock", false);
+	// Default ON: the family lock kick (SharedLibraryStopPlaying soft-kills
+	// the game ~100s in when two family members share a title) is the whole
+	// reason this option exists. Lumen's settings schema also defaults it to
+	// true; a mismatch here meant a regenerated config silently re-enabled
+	// the lock.
+	disableFamilyLock = getSetting<bool>(node, "DisableFamilyShareLock", true);
 	disableParentalRestrictions = getSetting<bool>(node, "DisableParentalRestrictions", false);
 	useWhiteList = getSetting<bool>(node, "UseWhitelist", false);
 	maxSchemaTries = getSetting<uint32_t>(node, "MaxSchemaTries", 10);
@@ -720,6 +725,7 @@ bool CConfig::loadSettings()
 	depotBlacklist = getList<uint32_t>(node, "DepotBlacklist");
 
 	fakeAppIds = getMap<uint32_t, uint32_t>(node, "FakeAppIds");
+	familyShareFakeAppId = getSetting<uint32_t>(node, "FamilyShareFakeAppId", 0);
 	manifestIds = getMap<uint32_t, uint64_t>(node, "ManifestIds");
 	appTokens = getMap<uint32_t, uint64_t>(node, "AppTokens");
 	// getMap only logs numeric values, so keys stay out of the log.

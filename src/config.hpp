@@ -95,6 +95,10 @@ public:
 	MTVariable<std::unordered_map<uint32_t, std::string>> cdKeys;
 	MTVariable<std::unordered_set<uint32_t>> fakeOffline;
 	MTVariable<std::unordered_map<uint32_t, uint32_t>> fakeAppIds;
+	// AppId every family-shared game is masked with (0 disables). Both family
+	// members need the same value so matchmaking/networking see one AppId on
+	// both sides (SLSsteam PR #188).
+	MTVariable<uint32_t> familyShareFakeAppId;
 	MTVariable<std::unordered_map<uint32_t, uint64_t>> manifestIds;
 	MTVariable<std::unordered_set<uint32_t>> depotBlacklist;
 	MTVariable<FakeGame_t> idleStatus;

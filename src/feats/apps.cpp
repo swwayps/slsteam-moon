@@ -230,6 +230,20 @@ bool Apps::unlockApp(uint32_t appId, AppOwnershipInfo_t* info, const CSteamId& o
 		info->realOwner = 0;
 		info->familyShared = info->owner != g_currentSteamId.accountId();
 	}
+	else if (g_config.disableFamilyLock.get())
+	{
+		// Family bypass: present the borrowed title as natively owned. The
+		// client then skips the borrowed-app flow entirely — no free-license
+		// request under the lender's package, no running-apps reconciliation
+		// against the lender, and the server sees a native-owner session in
+		// GamesPlayed instead of a borrower one. Combined with the incoming
+		// 9406/NotifyRunningApps chokes this is what lets two family members
+		// sit in the same game at once.
+		g_pLog->once("Taking ownership of family shared title %u (family lock disabled)\n", appId);
+		info->owner = g_currentSteamId.accountId();
+		info->realOwner = 0;
+		info->familyShared = false;
+	}
 	else
 	{
 		g_pLog->once("Not taking ownership of %u since it's a family shared title\n", appId);
@@ -690,13 +704,71 @@ bool Apps::shouldDisableUpdates(uint32_t appId)
 	return atPinned;
 }
 
+/*
+ * True when the app is being used through Family Sharing (legacy or New Steam
+ * Families / FamilyGroups) without a directly owned license. SLSsteam PR #175:
+ * forwarding such a borrowed session to the CM servers makes Valve start the
+ * 180s family-lock timer, which terminates the game and disconnects the client
+ * with "This account logged in on another computer" every 3-5 minutes.
+ *
+ * New Steam Families reports borrowed apps as self-owned in CheckAppOwnership
+ * (owner == self), but the 0x35 "borrowed" byte is still set (PR #188), and the
+ * GamesPlayed packet carries the lender as owner_id for borrowed sessions.
+ */
+static bool isFamilySharedApp(
+	CUser* usr, const uint32_t appId, const uint32_t packetOwnerId = 0)
+{
+	if (!appId)
+	{
+		return false;
+	}
+
+	const bool hasSelf = g_currentSteamId.isSet();
+	const uint32_t selfAccountId = g_currentSteamId.accountId();
+
+	if (packetOwnerId && hasSelf && packetOwnerId != selfAccountId)
+	{
+		return true;
+	}
+
+	if (!usr)
+	{
+		return false;
+	}
+
+	AppOwnershipInfo_t info {};
+	// Raw trampoline answer: not moon's mutated ownership state.
+	if (!usr->checkAppOwnership(appId, &info))
+	{
+		return false;
+	}
+
+	// Legacy Family Sharing: Steam directly flags the ownership info.
+	if (info.familyShared)
+	{
+		return true;
+	}
+
+	if (info.owner && hasSelf && info.owner != selfAccountId)
+	{
+		return true;
+	}
+
+	// New Steam Families: owner == self and the legacy flag cleared, but the
+	// borrowed byte (0x35, surfaced as familyShared by the SDK struct) is set.
+	return usr->isFamilyShared(appId);
+}
+
 void Apps::sendGamesPlayed(CNetPacket* pkt)
 {
 	auto msg = pkt->deserializeBody<CMsgClientGamesPlayed>();
 
 	auto titles = g_config.gameTitles.get();
+	const bool famBypass = g_config.disableFamilyLock.get();
+	CUser* usr = getLocalUser();
 
-	for (int i = 0; i < msg.games_played_size(); i++)
+	// Iterate backward so removing unmasked Family-Shared entries does not skip items.
+	for (int i = msg.games_played_size() - 1; i >= 0; i--)
 	{
 		auto game = msg.mutable_games_played(i);
 		if (!game->game_id())
@@ -713,12 +785,24 @@ void Apps::sendGamesPlayed(CNetPacket* pkt)
 			continue;
 		}
 
+		const uint32_t fakeAppId = FakeAppIds::getFakeAppId(gameId);
+
+		// Omit unmasked Family-Shared apps so Valve's CM server never sees a
+		// shared session conflict and starts its 180s kick timer.
+		if (famBypass && !fakeAppId &&
+		    isFamilySharedApp(usr, static_cast<uint32_t>(gameId), game->owner_id()))
+		{
+			LOG_DEBUG("Hiding unmasked Family-Shared app %lu from CMsgClientGamesPlayed\n", gameId);
+			msg.mutable_games_played()->DeleteSubrange(i, 1);
+			continue;
+		}
+
 		if (titles.contains(gameId))
 		{
 			game->set_game_extra_info(titles[gameId]);
 		}
 		//This probably belongs into FakeAppIds, but the GameTitles does not so it stays here
-		else if (FakeAppIds::getFakeAppId(gameId))
+		else if (fakeAppId)
 		{
 			char name[256] {}; //No clue how long titles can get
 			int len = 0;
@@ -856,6 +940,53 @@ void Apps::sendMsg(CNetPacket *pkt)
 		default:
 			break;
 	}
+}
+
+/*
+ * Drop an outbound CM frame before Steam sends it (SLSsteam PR #175).
+ * Rich Presence uploads for family-shared apps leak the borrowed session to
+ * the CM servers even when the GamesPlayed entry is hidden, and the server
+ * answers with the 180s family-lock timer: game terminated, client signed out
+ * with "This account logged in on another computer" every 3-5 minutes.
+ */
+bool Apps::shouldChokeSendPacket(const CNetPacket* pkt)
+{
+	if (!pkt || !pkt->isValid() || !pkt->isProtoBuf())
+	{
+		return false;
+	}
+
+	if (!g_config.disableFamilyLock.get())
+	{
+		return false;
+	}
+
+	if (pkt->getProtoBufType() != k_EMsgClientRichPresenceUpload)
+	{
+		return false;
+	}
+
+	CMsgProtoBufHeader header;
+	if (!pkt->deserializeHeader(header))
+	{
+		return false;
+	}
+
+	if (!header.has_routing_appid() || !header.routing_appid())
+	{
+		return false;
+	}
+
+	const uint32_t routingAppId = header.routing_appid();
+	// Masked apps present under their fake AppId; the server never correlates
+	// them with the real shared license.
+	if (FakeAppIds::getFakeAppId(routingAppId))
+	{
+		return false;
+	}
+
+	CUser* usr = getLocalUser();
+	return isFamilySharedApp(usr, routingAppId, 0);
 }
 
 void Apps::setConfigStoreString(const char* key, const char* value)

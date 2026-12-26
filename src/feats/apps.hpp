@@ -54,6 +54,11 @@ namespace Apps
 	void sendGamesPlayed(CNetPacket* packet);
 	void sendPICSInfoRequest(CNetPacket* packet);
 	void sendMsg(CNetPacket* packet);
+	// Drop an outbound CM frame before Steam sends it: Rich Presence uploads
+	// for family-shared apps leak the borrowed session to the CM servers and
+	// start the 180s family-lock timer ("This account logged in on another
+	// computer"). SLSsteam PR #175.
+	bool shouldChokeSendPacket(const CNetPacket* packet);
 
 	void setConfigStoreString(const char* key, const char* value);
 };
