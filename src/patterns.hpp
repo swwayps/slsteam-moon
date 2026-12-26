@@ -128,6 +128,8 @@ namespace Patterns
 	namespace CClientConnection
 	{
 		extern Pattern_t ReconnectDelayImul;
+		extern Pattern_t ConnStateHandler;
+		extern Pattern_t StartAutoReconnectEntry;
 	}
 
 	namespace CDepotDownloadMgr

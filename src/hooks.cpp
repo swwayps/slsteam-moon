@@ -327,6 +327,38 @@ static void hkTraceIPC(const char* iface, const char* fn)
 	Hooks::TraceIPC.tramp.fn(iface, fn);
 }
 
+// CloseSwallow: block the borrower's CM force-close from ever reaching the
+// game's steamapi pipe. The connection-state handler's disconnect family
+// (esi != 0x25) transitions state to 3, fires SteamServersDisconnected_t
+// into every IPC game client, and schedules the 7-10s reconnect backoff.
+// The buckshot host session dies on that event alone. Skipping the whole
+// family keeps the client "connected" through the server's close; the CM
+// socket is rebuilt directly via StartAutoReconnect (ReconnectClamp makes
+// the rebuild immediate), so steamapi never sees a disconnect and the p2p
+// session survives.
+static lm_address_t g_startAutoReconnect = LM_ADDRESS_BAD;
+
+static void hkConnStateHandler(void* self, int event)
+{
+	if (event == 0x25)
+	{
+		// Connect/logon transition: run the original.
+		Hooks::ConnStateHandler.tramp.fn(self, event);
+		return;
+	}
+
+	if (g_startAutoReconnect != LM_ADDRESS_BAD)
+	{
+		typedef void (*StartAutoReconnect_t)(void*);
+		reinterpret_cast<StartAutoReconnect_t>(g_startAutoReconnect)(self);
+		return;
+	}
+
+	// No StartAutoReconnect resolved: fall through to the original so the
+	// client still recovers, just with the visible disconnect event.
+	Hooks::ConnStateHandler.tramp.fn(self, event);
+}
+
 std::unordered_map<int, LuaHook*> LuaHook::hooks;
 
 LuaHook::LuaHook(const char* name, void* targetFn)
@@ -1457,9 +1489,12 @@ namespace Hooks
 	static bool configStoreHookReady = false;
 	static bool friendGameHookReady = false;
 	static bool traceIpcHookReady = false;
+	static bool connStateHookReady = false;
 	static bool manifestRequestHookReady = false;
 
 	DetourHook<TraceIPC_t> TraceIPC;
+
+	DetourHook<ConnStateHandler_t> ConnStateHandler;
 
 
 	DetourHook<CCMInterface_RecvPkt_t> CCMInterface_RecvPkt;
@@ -1645,6 +1680,26 @@ bool Hooks::setup()
 		g_pLog->warn("TraceIPC hook unavailable; ExtendedLogging IPC trace disabled\n");
 	}
 
+	// CloseSwallow: block the borrower's CM force-close from reaching the
+	// game's steamapi pipe. Gated by DisableFamilyShareLock.
+	if (g_config.disableFamilyLock.get())
+	{
+		g_startAutoReconnect =
+		    Patterns::CClientConnection::StartAutoReconnectEntry.address;
+		connStateHookReady =
+		    ConnStateHandler.setup(
+		        Patterns::CClientConnection::ConnStateHandler, &hkConnStateHandler);
+		if (!connStateHookReady)
+		{
+			g_pLog->warn("ConnStateHandler hook unavailable; CloseSwallow disabled\n");
+		}
+		else
+		{
+			g_pLog->info("CloseSwallow: borrower disconnect event blocked; CM rebuilt via StartAutoReconnect at %p\n",
+			             reinterpret_cast<void*>(g_startAutoReconnect));
+		}
+	}
+
 	// The server-browser hooks sit on fixed vtable slots that are validated
 	// against a layout anchor (vftableinfo.cpp). A shifted layout disables
 	// FakeAppIds in the server browser instead of every hook.
@@ -1792,6 +1847,8 @@ bool Hooks::place()
 	// An optional hook that fails only loses its feature; place() warns.
 	if (traceIpcHookReady)
 		TraceIPC.place();
+	if (connStateHookReady)
+		ConnStateHandler.place();
 	bool required = CCMInterface_RecvPkt.place();
 
 	if (manifestRequestHookReady)
