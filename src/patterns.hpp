@@ -125,6 +125,11 @@ namespace Patterns
 		extern Pattern_t BBuildAndAsyncSendFrame;
 	}
 
+	namespace CClientConnection
+	{
+		extern Pattern_t ReconnectDelayImul;
+	}
+
 	namespace CDepotDownloadMgr
 	{
 		extern Pattern_t BYldRequestDepotManifest;

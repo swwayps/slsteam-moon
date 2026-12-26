@@ -47,6 +47,7 @@
 #include "feats/parental.hpp"
 #include "feats/pics.hpp"
 #include "feats/reconcilepin.hpp"
+#include "feats/reconnectclamp.hpp"
 #include "feats/steamstub.hpp"
 #include "feats/ticket.hpp"
 #include "ownerwork.hpp"
@@ -1778,6 +1779,7 @@ bool Hooks::setup()
 	ManifestBind::setup();
 	DepotQuarantine::setup();
 	ReconcilePin::setup();
+	ReconnectClamp::setup();
 	Parental::setup();
 	return true;
 }

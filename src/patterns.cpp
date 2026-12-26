@@ -790,6 +790,7 @@ bool Patterns::init()
 	CDepotDownloadMgr::OnChunkUnpackedStack.optional = true;
 	CDepotDownloadMgr::OnChunkUnpackedReg.optional = true;
 	TraceIPC.optional = true;
+	CClientConnection::ReconnectDelayImul.optional = true;
 	ParentalSignatureCheck.optional = true;
 	ParentalSettingsReceived.optional = true;
 	SteamUI::AppControllerRunFrame.optional = true;
@@ -1237,6 +1238,26 @@ namespace Patterns
 		{
 			"CDepotDownloadMgr::BYldRequestDepotManifest",
 			"41 57 48 8D 41 FF 41 89 D7 41 56 41 55 41 54 4D 89 C4 55 48 89 CD 53 48 89 FB 48 81 EC ? ? 00 00 48 83 F8 FD",
+			SigFollowMode::None
+		};
+	}
+
+	namespace CClientConnection
+	{
+		// CClientConnection::StartAutoReconnect delay computation
+		// (steamclient.so x86-64, buildid 8561ad9b...): the borrower's
+		// reconnect backoff after the CM force-closes the shared-license
+		// session. One match:
+		//   cvttss2si  xmm0, eax        trunc(WeakRandomFloat * base) -> seconds
+		//   movslq    eax, rbp
+		//   imul      rbp, rbp, 1000000 seconds -> microseconds
+		//   test      rbp, rbp
+		// ReconnectClamp rewrites the imul multiplier to 1 so the timer
+		// fires immediately instead of after the observed 7-10s backoff.
+		Pattern_t ReconnectDelayImul
+		{
+			"CClientConnection::ReconnectDelayImul",
+			"F3 0F 2C C0 48 63 E8 48 69 ED 40 42 0F 00 48 85 ED",
 			SigFollowMode::None
 		};
 	}
